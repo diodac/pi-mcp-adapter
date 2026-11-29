@@ -78,6 +78,7 @@ export interface UiServerOptions {
   state?: McpExtensionState;
   onNeedsAuth?: SessionRecoveryDeps["onNeedsAuth"];
   consentManager: ConsentManager;
+  embedded?: boolean;
   hostContext?: UiHostContext;
   initialResultPromise?: Promise<CallToolResult>;
   sessionToken?: string;
@@ -114,6 +115,8 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
   let sandboxProxyUrl: string | null = null;
   let closeTimer: NodeJS.Timeout | null = null;
   let listenersClosed = false;
+  let hostServed = false;
+  let embeddedClose: { reason: string; done: Promise<void>; resolve(): void; timer: NodeJS.Timeout } | undefined;
 
   // Track messages from UI for retrieval
   const sessionMessages: UiSessionMessages = {
@@ -313,8 +316,27 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
     pushEvent("session-complete", { reason });
     completed = true;
     stopWatchdog();
+    if (embeddedClose) {
+      clearTimeout(embeddedClose.timer);
+      embeddedClose.resolve();
+    }
     options.onComplete?.(reason);
     scheduleListenerClose();
+  };
+
+  const closeEmbedded = (reason: string): Promise<void> => {
+    if (completed) return Promise.resolve();
+    if (embeddedClose) return embeddedClose.done;
+    if (!hostServed) {
+      markCompleted(reason);
+      return Promise.resolve();
+    }
+    const { promise, resolve } = Promise.withResolvers<void>();
+    // An unresponsive or disconnected app must not prevent the host from closing.
+    const timer = setTimeout(() => markCompleted(reason), 1200);
+    embeddedClose = { reason, done: promise, resolve, timer };
+    pushEvent("session-closing", { reason });
+    return promise;
   };
 
   const hostServer = http.createServer(async (req, res) => {
@@ -353,6 +375,11 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
           return;
         }
 
+        if (options.embedded && completed) {
+          sendText(res, 410, "MCP App session ended");
+          return;
+        }
+        hostServed = true;
         const html = buildHostHtmlTemplate({
           sessionToken,
           serverName: options.serverName,
@@ -363,6 +390,7 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
           requireToolConsent: options.consentManager.requiresPrompt(options.serverName),
           cacheToolConsent: options.consentManager.shouldCacheConsent(),
           hostContext,
+          embedded: options.embedded === true,
           sandboxProxyUrl,
         });
 
@@ -668,7 +696,7 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
         const reason = typeof (params as { reason?: string }).reason === "string"
           ? (params as { reason?: string }).reason!
           : "done";
-        markCompleted(reason);
+        markCompleted(embeddedClose?.reason ?? reason);
         sendJson(res, 200, { ok: true, result: {} });
         return;
       }
@@ -706,7 +734,8 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
   watchdog = setInterval(() => {
     if (completed) return;
     if (Date.now() - lastHeartbeatAt <= ABANDONED_GRACE_MS) return;
-    markCompleted("stale");
+    if (options.embedded) void closeEmbedded("stale");
+    else markCompleted("stale");
   }, WATCHDOG_INTERVAL_MS);
   watchdog.unref();
 
@@ -845,6 +874,7 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
             markCompleted(reason ?? "closed");
             closeListeners();
           },
+          ...(options.embedded ? { closeGracefully: closeEmbedded } : {}),
           sendToolInput: (args: Record<string, unknown>) => {
             pushEvent("tool-input", { arguments: args });
           },

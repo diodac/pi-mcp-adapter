@@ -24,6 +24,29 @@ import { throwIfAborted } from "./abort.ts";
 import { InputRequiredNeedsUiError } from "./errors.ts";
 
 let activeGlimpseWindow: { close(): void } | null = null;
+const embeddedSessions = new WeakMap<McpExtensionState, Set<UiServerHandle>>();
+
+type EmbeddedUiHost = {
+  open?: (view: { url: string; server: string; tool: string; close(): Promise<void> }) => (() => void) | undefined;
+};
+
+async function closeEmbeddedView(handle: UiServerHandle, reason: string): Promise<void> {
+  if (handle.closeGracefully) await handle.closeGracefully(reason);
+  else handle.close(reason);
+}
+
+export async function closeEmbeddedUiSessions(state: McpExtensionState, reason: string): Promise<void> {
+  await Promise.all(Array.from(embeddedSessions.get(state) ?? [], (handle) => closeEmbeddedView(handle, reason)));
+}
+
+function getEmbeddedSessions(state: McpExtensionState): Set<UiServerHandle> {
+  let sessions = embeddedSessions.get(state);
+  if (!sessions) {
+    embeddedSessions.set(state, sessions = new Set());
+    state.owner.addCleanup(() => closeEmbeddedUiSessions(state, "runtime_owner_stopped"));
+  }
+  return sessions;
+}
 
 export interface UiSessionRequest {
   serverName: string;
@@ -35,7 +58,7 @@ export interface UiSessionRequest {
   onNeedsAuth?: SessionRecoveryDeps["onNeedsAuth"];
 }
 
-export type UiSessionViewer = "browser" | "glimpse" | "orca" | "suppressed";
+export type UiSessionViewer = "browser" | "glimpse" | "orca" | "suppressed" | "workspace";
 
 export interface UiSessionRuntime {
   serverName: string;
@@ -68,6 +91,10 @@ export function summarizeUiSessionResult(uiSession: UiSessionRuntime | null): Ui
       message: "Interactive UI was unavailable; returning the tool result inline.",
       uiOpen: false,
     };
+  }
+
+  if (uiSession.viewer === "workspace") {
+    return { message: "Interactive UI is open in The Workspace.", uiOpen: true, uiViewer: "workspace" };
   }
 
   if (!uiSession.windowOpen) {
@@ -223,8 +250,12 @@ export async function maybeStartUiSession(
 
   try {
     throwIfAborted(runtimeSignal);
+    const host: EmbeddedUiHost = {};
+    state.approvalEvents?.emit("workspace:mcp-apps:host:v1", host);
+    const embedded = host.open ? getEmbeddedSessions(state) : undefined;
+    if (embedded && embedded.size >= 12) throw new Error("Close an MCP App in The Workspace before opening another one");
     if (
-      state.uiServer &&
+      !embedded && state.uiServer &&
       state.uiServer.serverName === request.serverName &&
       state.uiServer.toolName === request.toolName
     ) {
@@ -304,11 +335,11 @@ export async function maybeStartUiSession(
     });
     throwIfAborted(runtimeSignal);
 
-    if (state.uiServer) {
+    if (!embedded && state.uiServer) {
       state.uiServer.close("replaced");
       state.uiServer = null;
     }
-    if (activeGlimpseWindow) {
+    if (!embedded && activeGlimpseWindow) {
       activeGlimpseWindow.close();
       activeGlimpseWindow = null;
     }
@@ -331,6 +362,8 @@ export async function maybeStartUiSession(
     let nextStreamSequence = 0;
     let handle: UiServerHandle;
     const resourceListenerToken = randomUUID();
+    let releaseView: (() => void) | undefined;
+    const ownsHandle = () => embedded ? embedded.has(handle) : state.uiServer === handle;
 
     const cleanupListeners = () => {
       if (streamToken) {
@@ -349,6 +382,7 @@ export async function maybeStartUiSession(
       state,
       ...(request.onNeedsAuth ? { onNeedsAuth: request.onNeedsAuth } : {}),
       consentManager: state.consentManager,
+      embedded: embedded !== undefined,
       ...(hostContext !== undefined ? { hostContext } : {}),
 
       onMessage: (params: UiMessageParams) => {
@@ -414,7 +448,11 @@ export async function maybeStartUiSession(
         active = false;
         cleanupListeners();
 
-        if (state.uiServer === handle) {
+        if (ownsHandle()) {
+          if (embedded) {
+            embedded.delete(handle);
+            releaseView?.();
+          }
           const messages = handle.getSessionMessages();
           const stream = handle.getStreamSummary();
           const hasContent =
@@ -448,10 +486,12 @@ export async function maybeStartUiSession(
             });
           }
 
-          state.uiServer = null;
-          if (activeGlimpseWindow) {
-            activeGlimpseWindow.close();
-            activeGlimpseWindow = null;
+          if (!embedded) {
+            state.uiServer = null;
+            if (activeGlimpseWindow) {
+              activeGlimpseWindow.close();
+              activeGlimpseWindow = null;
+            }
           }
         }
       },
@@ -465,7 +505,7 @@ export async function maybeStartUiSession(
 
     if (streamToken) {
       state.manager.registerUiStreamListener(streamToken, (serverName, notification) => {
-        if (!active || state.uiServer !== handle) return;
+        if (!active || !ownsHandle()) return;
         if (serverName !== request.serverName) return;
         nextStreamSequence += 1;
         handle.sendResultPatch(withStreamEnvelope(notification.result as CallToolResult, streamId, nextStreamSequence));
@@ -477,12 +517,26 @@ export async function maybeStartUiSession(
       request.serverName,
       request.uiResourceUri,
       (_serverName, uri) => {
-        if (!active || state.uiServer !== handle) return;
+        if (!active || !ownsHandle()) return;
         handle.sendResourceUpdated(uri);
       },
     );
 
-    state.uiServer = handle;
+    if (embedded && host.open) {
+      // Check again after async resource loading: several calls may land together.
+      if (embedded.size >= 12) {
+        handle.close("workspace_limit");
+        throw new Error("Close an MCP App in The Workspace before opening another one");
+      }
+      embedded.add(handle);
+      releaseView = host.open({ url: handle.url, server: request.serverName, tool: request.toolName, close: () => closeEmbeddedView(handle, "workspace_closed") });
+      if (!releaseView) {
+        handle.close("workspace_unavailable");
+        throw new Error("The Workspace could not accept the MCP App");
+      }
+    } else {
+      state.uiServer = handle;
+    }
 
     const viewerPref = process.env.MCP_UI_VIEWER?.toLowerCase();
     const uiSuppressed = viewerPref === "none" || viewerPref === "off" || viewerPref === "disabled";
@@ -491,7 +545,9 @@ export async function maybeStartUiSession(
     let windowOpen = true;
     const remoteByEnv = isRemoteSession();
 
-    if (uiSuppressed) {
+    if (embedded) {
+      viewer = "workspace";
+    } else if (uiSuppressed) {
       viewer = "suppressed";
       windowOpen = false;
       state.ui?.notify(
@@ -590,19 +646,19 @@ export async function maybeStartUiSession(
       url: handle.url,
       viewer,
       windowOpen,
-      isActive: () => active && state.uiServer === handle,
+      isActive: () => active && ownsHandle(),
       sendToolResult: (result: CallToolResult) => {
-        if (!active || state.uiServer !== handle) return;
+        if (!active || !ownsHandle()) return;
         nextStreamSequence += 1;
         handle.sendToolResult(withStreamEnvelope(result, streamId, nextStreamSequence));
       },
       sendResultPatch: (result: CallToolResult) => {
-        if (!active || state.uiServer !== handle) return;
+        if (!active || !ownsHandle()) return;
         nextStreamSequence += 1;
         handle.sendResultPatch(withStreamEnvelope(result, streamId, nextStreamSequence));
       },
       sendToolCancelled: (reason: string) => {
-        if (!active || state.uiServer !== handle) return;
+        if (!active || !ownsHandle()) return;
         handle.sendToolCancelled(reason);
       },
       close: (reason?: string) => {

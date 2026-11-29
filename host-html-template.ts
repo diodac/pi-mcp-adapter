@@ -16,6 +16,7 @@ export interface HostHtmlTemplateInput {
   requireToolConsent: boolean;
   cacheToolConsent: boolean;
   hostContext?: UiHostContext;
+  embedded?: boolean;
   appBridgeModuleUrl?: string;
   sandboxProxyUrl: string;
 }
@@ -55,18 +56,18 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
       --warn: #fbbf24;
       --bad: #f87171;
     }
-    @media (prefers-color-scheme: light) {
-      :root {
-        --bg: #f6f7fb;
-        --surface: #ffffff;
-        --text: #1d2939;
-        --muted: #667085;
-        --accent: #0ea5e9;
-        --border: rgba(15, 23, 42, 0.14);
-        --good: #059669;
-        --warn: #b45309;
-        --bad: #b91c1c;
-      }
+    :root[data-theme="dark"] { color-scheme: dark; }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f6f7fb;
+      --surface: #ffffff;
+      --text: #1d2939;
+      --muted: #667085;
+      --accent: #0ea5e9;
+      --border: rgba(15, 23, 42, 0.14);
+      --good: #059669;
+      --warn: #b45309;
+      --bad: #b91c1c;
     }
     * { box-sizing: border-box; }
     html, body { margin: 0; padding: 0; height: 100%; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
@@ -77,8 +78,9 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     .tool { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .badge { border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; font-size: 11px; color: var(--muted); white-space: nowrap; }
     .controls { display: flex; gap: 8px; align-items: center; }
-    .status { font-size: 12px; color: var(--muted); white-space: nowrap; }
-    button { border: 1px solid var(--border); background: transparent; color: var(--text); border-radius: 8px; padding: 6px 10px; cursor: pointer; font-size: 12px; }
+    .status { font-size: 12px; color: var(--muted); }
+    .app-notice { margin: 0; padding: 8px 14px; color: var(--bad); font-size: 13px; }
+    button { white-space: nowrap; border: 1px solid var(--border); background: transparent; color: var(--text); border-radius: 8px; padding: 6px 10px; cursor: pointer; font-size: 12px; }
     button.primary { border-color: color-mix(in srgb, var(--good) 40%, var(--border) 60%); color: var(--good); }
     button.danger { border-color: color-mix(in srgb, var(--bad) 40%, var(--border) 60%); color: var(--bad); }
     button:hover { background: color-mix(in srgb, var(--surface) 75%, var(--accent) 25%); }
@@ -93,8 +95,8 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
       header { align-items: stretch; flex-direction: column; gap: 8px; }
       .title { flex-wrap: wrap; row-gap: 4px; }
       .server { flex-basis: 100%; }
-      .controls { width: 100%; }
-      .status { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+      .controls { width: 100%; flex-wrap: wrap; }
+      .status { flex: 1 0 100%; }
       button { min-height: 44px; padding: 10px 14px; }
       main { padding: 6px; padding-inline: calc(6px + env(safe-area-inset-left, 0px)) calc(6px + env(safe-area-inset-right, 0px)); padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px)); }
       iframe { border-radius: 6px; }
@@ -110,11 +112,20 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
       <span class="badge">Sandboxed</span>
     </div>
     <div class="controls">
-      <span class="status" id="status">Loading UI...</span>
+      <span class="status" id="status" role="status">${input.embedded ? 'Loading MCP App…' : 'Loading UI...'}</span>
+      ${input.embedded ? '<button type="button" id="return-to-pi" hidden>Back to Pi</button>' : ''}
       <button class="primary" id="done-btn" title="Cmd/Ctrl+Enter">Done</button>
       <button class="danger" id="cancel-btn" title="Escape">Cancel</button>
     </div>
   </header>
+  ${input.embedded ? `<p class="app-notice" id="app-notice" role="status" hidden></p>
+  <div class="overlay" id="consent-overlay">
+    <section class="panel" aria-label="MCP tool permission">
+      <h2>Allow this app to call server tools?</h2>
+      <button type="button" id="consent-deny">Deny</button>
+      <button type="button" class="primary" id="consent-allow">Allow</button>
+    </section>
+  </div>` : ""}
   <main>
     <iframe id="mcp-app" sandbox="${APP_PROXY_SANDBOX}" referrerpolicy="no-referrer"></iframe>
   </main>
@@ -141,6 +152,7 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     const ALLOW_ATTRIBUTE = ${allowAttribute};
     const REQUIRE_TOOL_CONSENT = ${requireToolConsent};
     const CACHE_TOOL_CONSENT = ${cacheToolConsent};
+    const EMBEDDED = ${input.embedded === true};
     const SANDBOX_PROXY_URL = ${sandboxProxyUrl};
     const RESOURCE_CSP = ${resourceCsp};
     const RESOURCE_PERMISSIONS = ${resourcePermissions};
@@ -150,6 +162,14 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
 
     const iframe = document.getElementById("mcp-app");
     const statusNode = document.getElementById("status");
+    const appNotice = document.getElementById("app-notice");
+    const returnToPi = document.getElementById("return-to-pi");
+    returnToPi?.addEventListener("click", (event) => {
+      if (event.isTrusted && !returnToPi.hidden && window.parent !== window) {
+        // A packaged Workspace window has an opaque file origin. Send no session data.
+        window.parent.postMessage({ type: "workspace:mcp-apps:return-to-pi:v1" }, "*");
+      }
+    });
     const doneBtn = document.getElementById("done-btn");
     const cancelBtn = document.getElementById("cancel-btn");
     const errorOverlay = document.getElementById("error-overlay");
@@ -165,7 +185,13 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
       statusNode.style.color = isError ? "var(--bad)" : "var(--muted)";
     };
 
+    let hostError;
     const showError = (message) => {
+      if (EMBEDDED) {
+        hostError = message;
+        refreshAppStatus();
+        return;
+      }
       errorMessage.textContent = message;
       errorOverlay.classList.add("visible");
       setStatus("Error", true);
@@ -207,8 +233,45 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     };
 
     let consentGranted = !REQUIRE_TOOL_CONSENT;
+    let pendingConsent;
+    function askForToolConsent() {
+      const overlay = document.getElementById("consent-overlay");
+      if (!overlay) return Promise.resolve(window.confirm("Allow this UI to call server tools for this session?"));
+      return new Promise((resolve) => {
+        const allow = document.getElementById("consent-allow");
+        const deny = document.getElementById("consent-deny");
+        const finish = (approved) => (event) => {
+          if (!event.isTrusted) return;
+          overlay.classList.remove("visible");
+          allow.onclick = deny.onclick = null;
+          resolve(approved);
+        };
+        allow.onclick = finish(true);
+        deny.onclick = finish(false);
+        overlay.classList.add("visible");
+      });
+    }
+    function ensureToolConsent() {
+      if (consentGranted) return Promise.resolve(true);
+      pendingConsent ??= askForToolConsent().then(async (approved) => {
+        await post("/proxy/ui/consent", { approved });
+        if (approved && CACHE_TOOL_CONSENT) consentGranted = true;
+        return approved;
+      }).finally(() => { pendingConsent = undefined; });
+      return pendingConsent;
+    }
     const initialStreamContext = HOST_CONTEXT?.[STREAM_CONTEXT_KEY];
     const streamMode = initialStreamContext?.mode === "stream-first" ? "stream-first" : "eager";
+    const colorScheme = window.matchMedia("(prefers-color-scheme: dark)");
+    const isTheme = (value) => value === "dark" || value === "light";
+    const initialTheme = new URLSearchParams(location.search).get("workspaceTheme");
+    let workspaceTheme = EMBEDDED && isTheme(initialTheme) ? initialTheme : undefined;
+    let suppliedContext = HOST_CONTEXT;
+    const viewContext = () => ({
+      ...suppliedContext,
+      theme: workspaceTheme ?? suppliedContext.theme ?? (colorScheme.matches ? "dark" : "light"),
+    });
+    document.documentElement.dataset.theme = viewContext().theme;
 
     const bridge = new AppBridge(
       null,
@@ -224,8 +287,13 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
           ...(RESOURCE_PERMISSIONS ? { permissions: RESOURCE_PERMISSIONS } : {}),
         },
       },
-      { hostContext: HOST_CONTEXT }
+      { hostContext: viewContext() }
     );
+    const updateHostContext = () => {
+      const context = viewContext();
+      document.documentElement.dataset.theme = context.theme;
+      bridge.setHostContext(context);
+    };
 
     let sandboxResourceSent = false;
     bridge.onsandboxready = () => {
@@ -244,19 +312,11 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     };
 
     bridge.oncalltool = async (params) => {
-      if (!consentGranted) {
-        const accepted = window.confirm("Allow this UI to call server tools for this session?");
-        if (!accepted) {
-          await post("/proxy/ui/consent", { approved: false }).catch(() => {});
-          return {
-            isError: true,
-            content: [{ type: "text", text: "Tool call denied by user." }],
-          };
-        }
-        await post("/proxy/ui/consent", { approved: true });
-        if (CACHE_TOOL_CONSENT) {
-          consentGranted = true;
-        }
+      if (!await ensureToolConsent()) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Tool call denied by user." }],
+        };
       }
       const result = await post("/proxy/tools/call", params);
       // Notify agent about the tool call
@@ -317,11 +377,63 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
       return result;
     };
 
-    bridge.oninitialized = () => {
-      if (streamMode !== "stream-first") {
-        bridge.sendToolInput({ arguments: TOOL_ARGS });
+    // SSE can replay results while the app is still loading its scripts. Hold
+    // tool events until the app has completed the MCP Apps handshake.
+    const pendingToolEvents = [];
+    const maxPendingToolEvents = 128;
+    let appInitialized = false;
+    let toolEventsOverflowed = false;
+    let initializationDelayed = false;
+    let connectionInterrupted = false;
+    let toolOutcome;
+    function refreshAppStatus() {
+      if (!EMBEDDED) return;
+      returnToPi.hidden = !toolOutcome;
+      const notice = hostError ?? (initializationDelayed && !appInitialized
+        ? "The app did not initialize in time. It can still open if it finishes loading." : "");
+      appNotice.textContent = notice;
+      appNotice.hidden = !notice;
+      if (hostError) setStatus("MCP App error", true);
+      else if (connectionInterrupted) setStatus("Connection to the tool interrupted", true);
+      else if (!appInitialized && initializationDelayed) setStatus("MCP App not ready", true);
+      else if (!appInitialized) setStatus("Loading MCP App…");
+      else if (toolOutcome === "error") setStatus("Tool failed — see Pi for details", true);
+      else if (toolOutcome === "cancelled") setStatus("Tool did not complete — see Pi for details", true);
+      else if (toolOutcome === "result") setStatus("Tool result received");
+      else if (streamMode === "stream-first") setStatus("Streaming tool result…");
+      else setStatus("Waiting for tool result…");
+    }
+    const initializationTimer = EMBEDDED ? setTimeout(() => {
+      initializationDelayed = true;
+      refreshAppStatus();
+    }, 5000) : undefined;
+    const toolEventHandlers = {
+      "tool-input": (params) => bridge.sendToolInput(params),
+      "tool-result": (params) => bridge.sendToolResult(params),
+      "tool-cancelled": (params) => bridge.sendToolCancelled(params),
+      "result-patch": (params) => bridge.notification({ method: STREAM_PATCH_METHOD, params }),
+    };
+    async function forwardToolEvent(type, params) {
+      try {
+        await toolEventHandlers[type](params);
+      } catch (error) {
+        showError("Failed to forward " + type + ": " + String(error));
       }
-      setStatus(streamMode === "stream-first" ? "Streaming…" : "Connected");
+    }
+
+    bridge.oninitialized = () => {
+      if (appInitialized) return;
+      appInitialized = true;
+      clearTimeout(initializationTimer);
+      if (toolEventsOverflowed) return;
+      if (EMBEDDED) refreshAppStatus();
+      else setStatus(streamMode === "stream-first" ? "Streaming…" : "Connected");
+      if (streamMode !== "stream-first") {
+        void bridge.sendToolInput({ arguments: TOOL_ARGS }).catch((error) => {
+          showError("Failed to forward tool input: " + String(error));
+        });
+      }
+      for (const [type, params] of pendingToolEvents.splice(0)) void forwardToolEvent(type, params);
     };
 
     bridge.onsizechange = ({ width, height }) => {
@@ -347,6 +459,16 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     try {
       const transport = new PostMessageTransport(iframe.contentWindow, iframe.contentWindow);
       await bridge.connect(transport);
+      colorScheme.addEventListener("change", updateHostContext);
+      if (EMBEDDED && window.parent !== window) {
+        window.addEventListener("message", (event) => {
+          // Only the embedding window can change the host theme, not the widget.
+          if (event.source !== window.parent || event.data?.type !== "workspace:mcp-apps:theme:v1" || !isTheme(event.data.theme)) return;
+          workspaceTheme = event.data.theme;
+          updateHostContext();
+        });
+      }
+      updateHostContext();
     } catch (error) {
       console.error("[host] Bridge connection failed:", error);
       showError("Failed to initialize AppBridge: " + String(error));
@@ -359,69 +481,80 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     await iframeLoaded;
 
     const eventSource = new EventSource("/events?session=" + encodeURIComponent(SESSION_TOKEN));
-    eventSource.addEventListener("tool-input", (event) => {
-      try {
-        bridge.sendToolInput(JSON.parse(event.data));
-      } catch (error) {
-        showError("Failed to forward tool input: " + String(error));
-      }
-    });
-    eventSource.addEventListener("tool-result", (event) => {
-      try {
-        bridge.sendToolResult(JSON.parse(event.data));
-      } catch (error) {
-        showError("Failed to forward tool result: " + String(error));
-      }
-    });
-    eventSource.addEventListener("tool-cancelled", (event) => {
-      try {
-        bridge.sendToolCancelled(JSON.parse(event.data));
-      } catch (error) {
-        showError("Failed to forward cancellation: " + String(error));
-      }
-    });
+    for (const type of Object.keys(toolEventHandlers)) {
+      eventSource.addEventListener(type, (event) => {
+        let params;
+        try { params = JSON.parse(event.data); }
+        catch (error) { showError("Failed to read " + type + ": " + String(error)); return; }
+        if (EMBEDDED && (type === "tool-result" || type === "tool-cancelled")) {
+          // Receiving a result does not tell us whether the sandboxed app rendered it.
+          toolOutcome = type === "tool-cancelled" ? "cancelled" : params?.isError ? "error" : "result";
+          refreshAppStatus();
+        }
+        if (toolEventsOverflowed) return;
+        if (appInitialized) {
+          void forwardToolEvent(type, params);
+        } else if (pendingToolEvents.length < maxPendingToolEvents) {
+          pendingToolEvents.push([type, params]);
+        } else {
+          toolEventsOverflowed = true;
+          pendingToolEvents.length = 0;
+          showError("MCP App received too many tool events before initializing. Reopen this UI to retry.");
+        }
+      });
+    }
     eventSource.addEventListener("resource-updated", () => {
       setStatus("Resource updated on the server. Reopen this UI to load the latest version.");
     });
-    eventSource.addEventListener("result-patch", async (event) => {
-      try {
-        await bridge.notification({
-          method: STREAM_PATCH_METHOD,
-          params: JSON.parse(event.data),
-        });
-      } catch (error) {
-        showError("Failed to forward stream patch: " + String(error));
-      }
-    });
     eventSource.addEventListener("host-context", (event) => {
       try {
-        bridge.setHostContext(JSON.parse(event.data));
+        suppliedContext = { ...suppliedContext, ...JSON.parse(event.data) };
+        updateHostContext();
       } catch {}
     });
+    let teardown;
+    const teardownOnce = () => teardown ??= bridge.teardownResource({}).catch(() => {});
     eventSource.addEventListener("session-complete", async () => {
-      await bridge.teardownResource({}).catch(() => {});
+      await teardownOnce();
       eventSource.close();
       closeOrShowDone();
     });
+    if (EMBEDDED) eventSource.addEventListener("session-closing", (event) => {
+      void complete(JSON.parse(event.data).reason);
+    });
+    if (EMBEDDED) eventSource.onopen = () => {
+      connectionInterrupted = false;
+      refreshAppStatus();
+    };
     eventSource.onerror = () => {
-      setStatus("Connection lost", true);
+      if (EMBEDDED) {
+        connectionInterrupted = true;
+        refreshAppStatus();
+      } else setStatus("Connection lost", true);
     };
 
     const heartbeat = setInterval(() => {
       post("/proxy/ui/heartbeat", {}).catch(() => {});
     }, 10000);
 
-    const complete = async (reason) => {
+    let completion;
+    const complete = (reason) => completion ??= (async () => {
+      clearTimeout(initializationTimer);
+      if (EMBEDDED) {
+        // Send the request before acknowledging closure. Bound the wait even when
+        // the App closes itself and there is no server-side close timer yet.
+        let deadline;
+        await Promise.race([teardownOnce(), new Promise(resolve => { deadline = setTimeout(resolve, 900); })]);
+        clearTimeout(deadline);
+      }
       try {
         await post("/proxy/ui/complete", { reason });
       } catch {}
-      try {
-        await bridge.teardownResource({});
-      } catch {}
+      if (!EMBEDDED) await teardownOnce();
       clearInterval(heartbeat);
       eventSource.close();
       closeOrShowDone();
-    };
+    })();
 
     doneBtn.addEventListener("click", () => complete("done"));
     cancelBtn.addEventListener("click", () => complete("cancel"));

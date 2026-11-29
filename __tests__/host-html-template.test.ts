@@ -196,12 +196,14 @@ describe("buildHostHtmlTemplate", () => {
       expect(html).toContain("const CACHE_TOOL_CONSENT = false");
     });
 
-    it("records explicit consent denials", () => {
+    it("records explicit consent denials from an embedded view", () => {
       const html = buildHostHtmlTemplate(
-        createMinimalInput({ requireToolConsent: true })
+        createMinimalInput({ requireToolConsent: true, embedded: true })
       );
 
-      expect(html).toContain('await post("/proxy/ui/consent", { approved: false }).catch(() => {});');
+      expect(html).toContain('id="consent-deny"');
+      expect(html).toContain('deny.onclick = finish(false);');
+      expect(html).toContain('await post("/proxy/ui/consent", { approved });');
       expect(html).toContain("Tool call denied by user.");
     });
   });
@@ -376,8 +378,8 @@ describe("buildHostHtmlTemplate", () => {
       const html = buildHostHtmlTemplate(createMinimalInput());
 
       expect(html).toContain('const STREAM_PATCH_METHOD = "notifications/pi-mcp-adapter/ui-result-patch"');
-      expect(html).toContain('eventSource.addEventListener("result-patch"');
-      expect(html).toContain("bridge.notification({");
+      expect(html).toContain('"result-patch": (params) => bridge.notification({ method: STREAM_PATCH_METHOD, params })');
+      expect(html).toMatch(/for \(const type of Object\.keys\(toolEventHandlers\)\) \{\s*eventSource\.addEventListener\(type,/);
     });
 
     it("skips initial tool input in stream-first mode", () => {
@@ -395,8 +397,7 @@ describe("buildHostHtmlTemplate", () => {
       );
 
       expect(html).toContain('const streamMode = initialStreamContext?.mode === "stream-first" ? "stream-first" : "eager";');
-      expect(html).toContain('if (streamMode !== "stream-first") {');
-      expect(html).toContain('bridge.sendToolInput({ arguments: TOOL_ARGS });');
+      expect(html).toMatch(/if \(streamMode !== "stream-first"\) \{\s*void bridge\.sendToolInput\(\{ arguments: TOOL_ARGS \}\)/);
     });
   });
 

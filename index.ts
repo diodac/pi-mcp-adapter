@@ -1,3 +1,4 @@
+import { closeEmbeddedUiSessions } from "./ui-session.ts";
 import { registerProtocolBridge } from "./runtime-protocol.ts";
 export { registerMcpProtocol, MCP_PROTOCOL_EVENT, type McpProtocolDefinition, type McpProtocol, type McpProtocolSession, type McpProtocolStream, type McpProtocolWatch, type McpProtocolEnd } from "./runtime-protocol.ts";
 import { withFileMutationQueue, type AgentToolResult, type AgentToolUpdateCallback, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type RegisteredMcpServer, type ToolInfo } from "@earendil-works/pi-coding-agent";
@@ -375,6 +376,7 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
 
     if (publishStatus) publishMcpStatusShutdown(currentState.statusEvents);
 
+    await closeEmbeddedUiSessions(currentState, reason);
     if (currentState.uiServer) {
       currentState.uiServer.close(reason);
       currentState.uiServer = null;
