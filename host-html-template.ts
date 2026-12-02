@@ -13,8 +13,6 @@ export interface HostHtmlTemplateInput {
   toolArgs: Record<string, unknown>;
   resource: UiResourceContent;
   allowAttribute: string;
-  requireToolConsent: boolean;
-  cacheToolConsent: boolean;
   hostContext?: UiHostContext;
   embedded?: boolean;
   appBridgeModuleUrl?: string;
@@ -30,8 +28,6 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
   const toolName = safeInlineJSON(input.toolName);
   const hostContextJson = safeInlineJSON(hostContext);
   const allowAttribute = safeInlineJSON(input.allowAttribute);
-  const requireToolConsent = safeInlineJSON(input.requireToolConsent);
-  const cacheToolConsent = safeInlineJSON(input.cacheToolConsent);
   const moduleUrl = safeInlineJSON(input.appBridgeModuleUrl ?? DEFAULT_APP_BRIDGE_MODULE_URL);
   const sandboxProxyUrl = safeInlineJSON(input.sandboxProxyUrl);
   const resourceCsp = safeInlineJSON(input.resource.meta.csp);
@@ -150,8 +146,6 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     const TOOL_ARGS = ${toolArgs};
     const HOST_CONTEXT = ${hostContextJson};
     const ALLOW_ATTRIBUTE = ${allowAttribute};
-    const REQUIRE_TOOL_CONSENT = ${requireToolConsent};
-    const CACHE_TOOL_CONSENT = ${cacheToolConsent};
     const EMBEDDED = ${input.embedded === true};
     const SANDBOX_PROXY_URL = ${sandboxProxyUrl};
     const RESOURCE_CSP = ${resourceCsp};
@@ -217,48 +211,81 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
       }
     });
 
-    const post = async (endpoint, params) => {
+    const postRequest = async (endpoint, params, consent) => {
       const response = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: SESSION_TOKEN, params }),
+        body: JSON.stringify({ token: SESSION_TOKEN, params, consent }),
       });
 
       const body = await response.json().catch(() => ({ ok: false, error: "Invalid JSON response" }));
+      if (endpoint === "/proxy/tools/call" && response.status === 403 &&
+          (body.toolConsent === "shared" || body.toolConsent === "per-call")) return body;
       if (!response.ok || !body.ok) {
         const message = body.error || ("HTTP " + response.status);
         throw new Error(message);
       }
-      return body.result ?? {};
+      return body;
     };
+    const post = async (endpoint, params) => (await postRequest(endpoint, params)).result ?? {};
 
-    let consentGranted = !REQUIRE_TOOL_CONSENT;
-    let pendingConsent;
-    function askForToolConsent() {
+    let pendingSharedConsent;
+    let perCallConsent = Promise.resolve();
+    let checkPendingConsent;
+    let cancelConsentPrompt;
+    let consentClosed = false;
+    const stopPromptingForConsent = () => {
+      consentClosed = true;
+      cancelConsentPrompt?.();
+    };
+    const hasSharedGrant = async () => {
+      const { granted } = await post("/proxy/ui/consent-status", {}).catch(() => ({}));
+      return granted === true;
+    };
+    async function askForToolConsent(shared) {
+      if (consentClosed) return;
       const overlay = document.getElementById("consent-overlay");
-      if (!overlay) return Promise.resolve(window.confirm("Allow this UI to call server tools for this session?"));
+      if (!overlay) {
+        if (shared && await hasSharedGrant()) return;
+        if (consentClosed) return;
+        return window.confirm(shared ? "Allow this UI to call server tools for this session?" : "Allow this tool call?");
+      }
       return new Promise((resolve) => {
         const allow = document.getElementById("consent-allow");
         const deny = document.getElementById("consent-deny");
-        const finish = (approved) => (event) => {
-          if (!event.isTrusted) return;
+        let settled = false;
+        const finish = (decision) => {
+          settled = true;
           overlay.classList.remove("visible");
           allow.onclick = deny.onclick = null;
-          resolve(approved);
+          checkPendingConsent = cancelConsentPrompt = undefined;
+          resolve(decision);
         };
-        allow.onclick = finish(true);
-        deny.onclick = finish(false);
-        overlay.classList.add("visible");
+        allow.onclick = (event) => { if (event.isTrusted) finish(true); };
+        deny.onclick = (event) => { if (event.isTrusted) finish(false); };
+        cancelConsentPrompt = () => finish(undefined);
+        if (shared) {
+          checkPendingConsent = async () => {
+            const granted = await hasSharedGrant();
+            if (settled) return;
+            if (granted) finish(undefined); // A sibling granted consent. Recheck at the tool endpoint.
+            else overlay.classList.add("visible");
+          };
+          // Cover a grant arriving between the tool refusal and opening this prompt.
+          void checkPendingConsent();
+        } else {
+          overlay.classList.add("visible");
+        }
       });
     }
-    function ensureToolConsent() {
-      if (consentGranted) return Promise.resolve(true);
-      pendingConsent ??= askForToolConsent().then(async (approved) => {
-        await post("/proxy/ui/consent", { approved });
-        if (approved && CACHE_TOOL_CONSENT) consentGranted = true;
-        return approved;
-      }).finally(() => { pendingConsent = undefined; });
-      return pendingConsent;
+    function requestToolConsent(shared) {
+      if (shared) {
+        pendingSharedConsent ??= askForToolConsent(true).finally(() => { pendingSharedConsent = undefined; });
+        return pendingSharedConsent;
+      }
+      const decision = perCallConsent.then(() => askForToolConsent(false));
+      perCallConsent = decision.catch(() => {});
+      return decision;
     }
     const initialStreamContext = HOST_CONTEXT?.[STREAM_CONTEXT_KEY];
     const streamMode = initialStreamContext?.mode === "stream-first" ? "stream-first" : "eager";
@@ -312,20 +339,13 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     };
 
     bridge.oncalltool = async (params) => {
-      if (!await ensureToolConsent()) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Tool call denied by user." }],
-        };
+      let consent;
+      while (!consentClosed) {
+        const response = await postRequest("/proxy/tools/call", params, consent);
+        if (!response.toolConsent) return response.result;
+        consent = await requestToolConsent(response.toolConsent === "shared");
       }
-      const result = await post("/proxy/tools/call", params);
-      // Notify agent about the tool call
-      await post("/proxy/ui/generated-tool-call-intent", {
-        tool: params.name,
-        arguments: params.arguments,
-        isError: result.isError
-      }).catch(() => {});
-      return result;
+      throw new Error("MCP App session ended");
     };
 
     bridge.onmessage = async (params) => post("/proxy/ui/message", params);
@@ -515,6 +535,7 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     let teardown;
     const teardownOnce = () => teardown ??= bridge.teardownResource({}).catch(() => {});
     eventSource.addEventListener("session-complete", async () => {
+      stopPromptingForConsent();
       await teardownOnce();
       eventSource.close();
       closeOrShowDone();
@@ -522,10 +543,14 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     if (EMBEDDED) eventSource.addEventListener("session-closing", (event) => {
       void complete(JSON.parse(event.data).reason);
     });
-    if (EMBEDDED) eventSource.onopen = () => {
-      connectionInterrupted = false;
-      refreshAppStatus();
-    };
+    if (EMBEDDED) {
+      eventSource.addEventListener("consent-granted", () => { void checkPendingConsent?.(); });
+      eventSource.onopen = () => {
+        void checkPendingConsent?.();
+        connectionInterrupted = false;
+        refreshAppStatus();
+      };
+    }
     eventSource.onerror = () => {
       if (EMBEDDED) {
         connectionInterrupted = true;
@@ -539,6 +564,7 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
 
     let completion;
     const complete = (reason) => completion ??= (async () => {
+      stopPromptingForConsent();
       clearTimeout(initializationTimer);
       if (EMBEDDED) {
         // Send the request before acknowledging closure. Bound the wait even when

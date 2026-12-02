@@ -97,27 +97,17 @@ class BrowserSimulator {
     if (res.status !== 200) throw new Error(`Send notification failed: ${res.status}`);
   }
 
-  async callTool(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
+  async callTool(name: string, args: Record<string, unknown> = {}, consent?: boolean): Promise<unknown> {
     const res = await request(`${this.serverUrl}/proxy/tools/call`, {
       method: "POST",
       body: {
         token: this.sessionToken,
         params: { name, arguments: args },
+        consent,
       },
     });
     if (res.status !== 200) throw new Error(`Tool call failed: ${res.status}`);
     return (res.body as { result: unknown }).result;
-  }
-
-  async grantConsent(): Promise<void> {
-    const res = await request(`${this.serverUrl}/proxy/ui/consent`, {
-      method: "POST",
-      body: {
-        token: this.sessionToken,
-        params: { approved: true },
-      },
-    });
-    if (res.status !== 200) throw new Error(`Consent failed: ${res.status}`);
   }
 
   async heartbeat(): Promise<void> {
@@ -313,12 +303,9 @@ describe("MCP UI Integration", () => {
       // First tool call should fail - no consent yet
       await expect(browser.callTool("get_data")).rejects.toThrow();
 
-      // Grant consent
-      await browser.grantConsent();
-
-      // Now tool call should succeed
-      const result = await browser.callTool("get_data");
-      expect(result).toBeDefined();
+      // The trusted host supplies the user's decision with this call.
+      await expect(browser.callTool("get_data", {}, true)).resolves.toBeDefined();
+      await expect(browser.callTool("get_data")).resolves.toBeDefined();
     });
 
     it("tracks in-flight requests correctly", async () => {

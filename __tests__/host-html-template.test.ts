@@ -14,8 +14,6 @@ function createMinimalInput(overrides: Partial<HostHtmlTemplateInput> = {}): Hos
       meta: {},
     },
     allowAttribute: "",
-    requireToolConsent: false,
-    cacheToolConsent: true,
     sandboxProxyUrl: "http://localhost:9876/sandbox",
     ...overrides,
   };
@@ -107,12 +105,11 @@ describe("buildHostHtmlTemplate", () => {
       expect(html).toContain("visibilitychange");
     });
 
-    it("sends generated tool-call intents through a host-only endpoint", () => {
+    it("does not turn a completed app tool call into a model intent", () => {
       const html = buildHostHtmlTemplate(createMinimalInput());
 
-      expect(html).toContain('await post("/proxy/ui/generated-tool-call-intent", {');
-      expect(html).toContain("tool: params.name");
-      expect(html).not.toContain("_piGeneratedToolCallIntent");
+      expect(html).not.toContain("generated-tool-call-intent");
+      expect(html).not.toContain('intent: "call_tool"');
     });
   });
 
@@ -172,39 +169,14 @@ describe("buildHostHtmlTemplate", () => {
   });
 
   describe("consent handling", () => {
-    it("injects requireToolConsent=false", () => {
-      const html = buildHostHtmlTemplate(
-        createMinimalInput({ requireToolConsent: false })
-      );
+    it("uses request-time consent rather than embedding approval in a page", () => {
+      const html = buildHostHtmlTemplate(createMinimalInput({ embedded: true }));
 
-      expect(html).toContain("const REQUIRE_TOOL_CONSENT = false");
-    });
-
-    it("injects requireToolConsent=true", () => {
-      const html = buildHostHtmlTemplate(
-        createMinimalInput({ requireToolConsent: true })
-      );
-
-      expect(html).toContain("const REQUIRE_TOOL_CONSENT = true");
-    });
-
-    it("injects cacheToolConsent", () => {
-      const html = buildHostHtmlTemplate(
-        createMinimalInput({ cacheToolConsent: false })
-      );
-
-      expect(html).toContain("const CACHE_TOOL_CONSENT = false");
-    });
-
-    it("records explicit consent denials from an embedded view", () => {
-      const html = buildHostHtmlTemplate(
-        createMinimalInput({ requireToolConsent: true, embedded: true })
-      );
-
+      expect(html).not.toContain("const REQUIRE_TOOL_CONSENT");
+      expect(html).not.toContain("const CACHE_TOOL_CONSENT");
+      expect(html).toContain('response.status === 403');
       expect(html).toContain('id="consent-deny"');
-      expect(html).toContain('deny.onclick = finish(false);');
-      expect(html).toContain('await post("/proxy/ui/consent", { approved });');
-      expect(html).toContain("Tool call denied by user.");
+      expect(html).toContain('if (event.isTrusted) finish(false)');
     });
   });
 

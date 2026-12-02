@@ -7,6 +7,7 @@ export type ToolConsentMode = "never" | "once-per-server" | "always";
 export class ConsentManager {
   private approvedServers = new Set<string>();
   private deniedServers = new Set<string>();
+  private grantListeners = new Set<(serverName: string) => void>();
   private log = logger.child({ component: "ConsentManager" });
 
   constructor(
@@ -25,6 +26,11 @@ export class ConsentManager {
 
   shouldCacheConsent(): boolean {
     return this.mode !== "always";
+  }
+
+  onSharedGrant(listener: (serverName: string) => void): () => void {
+    this.grantListeners.add(listener);
+    return () => { this.grantListeners.delete(listener); };
   }
 
   registerDecision(serverName: string, approved: boolean): void {
@@ -86,6 +92,9 @@ export class ConsentManager {
     if (approved) {
       this.approvedServers.add(serverName);
       this.log.debug("Consent granted", { server: serverName });
+      if (this.mode === "once-per-server") {
+        for (const listener of this.grantListeners) listener(serverName);
+      }
       return;
     }
 

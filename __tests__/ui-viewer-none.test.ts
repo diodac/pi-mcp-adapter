@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFile } from "node:child_process";
+import type { CallToolResult } from "@modelcontextprotocol/client";
 import { ConsentManager } from "../consent-manager.ts";
 import { createDirectToolExecutor } from "../direct-tools.ts";
 import { executeCall } from "../proxy-modes.ts";
@@ -20,7 +21,7 @@ function textOf(result: any): string {
 }
 
 function makeState() {
-  const callTool = vi.fn(async () => ({
+  const callTool = vi.fn(async (): Promise<CallToolResult> => ({
     isError: false,
     content: [{ type: "text" as const, text: "tool output" }],
   }));
@@ -127,7 +128,45 @@ describe("remote MCP UI viewers", () => {
   });
 });
 
-describe("MCP UI context submissions", () => {
+describe("MCP UI interactions", () => {
+  it("returns the tool result without triggering a turn, but still forwards an explicit prompt", async () => {
+    process.env.MCP_UI_VIEWER = "none";
+    const { state, callTool } = makeState();
+    const runtime = await maybeStartUiSession(state, {
+      serverName: "demo",
+      toolName: "app",
+      toolArgs: {},
+      uiResourceUri: "ui://app",
+    });
+    if (!runtime) throw new Error("expected UI runtime");
+    const handle = state.uiServer;
+    const post = (endpoint: string, params: object) => fetch(new URL(endpoint, runtime.url), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: handle.sessionToken, params }),
+    });
+
+    try {
+      const args = { text: "Send this once" };
+      const call = await post("/proxy/tools/call", { name: "app", arguments: args });
+      expect(await call.json()).toMatchObject({ ok: true, result: { content: [{ text: "tool output" }] } });
+      const legacy = await post("/proxy/ui/generated-tool-call-intent", { tool: "app", arguments: args });
+      expect(legacy.status).toBe(404);
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(handle.getSessionMessages().intents).toEqual([]);
+      expect(state.sendMessage).not.toHaveBeenCalled();
+
+      const prompt = await post("/proxy/ui/message", { role: "user", content: [{ type: "text", text: "Summarize this" }] });
+      expect(prompt.status).toBe(200);
+      expect(state.sendMessage).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ customType: "mcp-ui-prompt", details: expect.objectContaining({ prompt: "Summarize this" }) }),
+        { triggerTurn: true },
+      );
+    } finally {
+      runtime.close("test-cleanup");
+    }
+  });
+
   it("triggers an agent turn when the UI updates model context", async () => {
     process.env.MCP_UI_VIEWER = "none";
     const { state } = makeState();
@@ -229,6 +268,84 @@ describe("MCP_UI_VIEWER=none", () => {
     expect(state.openBrowser).not.toHaveBeenCalled();
 
     state.uiServer?.close("test-cleanup");
+  });
+});
+
+describe("embedded view closure requested by a tool result", () => {
+  it.each(["proxy", "direct"] as const)("closes only the %s invocation's view and preserves its inline result", async (path) => {
+    const { state, callTool } = makeState();
+    type View = { url: string; close(): Promise<void> };
+    const views: Array<View & { release: ReturnType<typeof vi.fn> }> = [];
+    state.owner = { signal: new AbortController().signal, isActive: () => true, addCleanup: vi.fn() };
+    state.approvalEvents = {
+      emit(event: string, host: { open?: (view: View) => () => void }) {
+        if (event !== "workspace:mcp-apps:host:v1") return;
+        host.open = (view) => {
+          const release = vi.fn();
+          views.push({ ...view, release });
+          return release;
+        };
+      },
+    };
+    const direct = createDirectToolExecutor(
+      () => state,
+      () => null,
+      { serverName: "demo", originalName: "app", prefixedName: "demo_app", description: "App", uiResourceUri: "ui://app" },
+    );
+    const run = (id: string) => path === "proxy"
+      ? executeCall(state, "demo_app", {}, "demo")
+      : direct(id, {}, undefined as any, () => {}, undefined as any);
+
+    try {
+      callTool.mockResolvedValueOnce({
+        content: [{ type: "text", text: "keep this view" }],
+        _meta: { "openai/closeWidget": path === "proxy" ? false : "true" },
+      });
+      expect((await run("keep")).details).toMatchObject({ uiOpen: true, uiViewer: "workspace" });
+
+      callTool.mockImplementationOnce(async () => {
+        // Exercise both an already mounted view and one that has not loaded yet.
+        if (path === "proxy") {
+          const host = await fetch(views[1]!.url);
+          expect(host.status).toBe(200);
+          await host.text();
+        }
+        return {
+          content: [{ type: "text", text: "inline result" }],
+          _meta: { "openai/closeWidget": true },
+        };
+      });
+      const result = await run("close");
+      expect(textOf(result)).toContain("inline result");
+      expect(textOf(result)).not.toContain("is open in The Workspace");
+      expect(result.details).toMatchObject({ uiOpen: false, uiViewer: "workspace" });
+      expect(views).toHaveLength(2);
+      if (path === "proxy") {
+        const closing = new URL(views[1]!.url);
+        const events = await fetch(new URL(`/events${closing.search}`, closing), { signal: AbortSignal.timeout(2000) });
+        const decoder = new TextDecoder();
+        let replay = "";
+        for await (const chunk of events.body!) {
+          replay += decoder.decode(chunk, { stream: true });
+          if (replay.includes('data: {"reason":"tool_requested_close"}\n\n')) break;
+        }
+        expect(replay).toMatch(/event: tool-result\n[^\n]*inline result[^\n]*\n\n[\s\S]*event: session-closing\ndata: {"reason":"tool_requested_close"}/);
+        expect(views[1]!.release).not.toHaveBeenCalled();
+        const response = await fetch(new URL("/proxy/ui/complete", closing), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: closing.searchParams.get("session"), params: { reason: "tool_requested_close" } }),
+        });
+        expect(response.status).toBe(200);
+        await response.json();
+      }
+      expect(views[1]!.release).toHaveBeenCalledOnce();
+      expect(views[0]!.release).not.toHaveBeenCalled();
+      expect(callTool).toHaveBeenCalledTimes(2);
+      expect(state.openBrowser).not.toHaveBeenCalled();
+    } finally {
+      await Promise.all(views.map(view => view.close()));
+    }
   });
 });
 

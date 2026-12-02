@@ -9,7 +9,7 @@ import {
 } from "@modelcontextprotocol/client";
 import { ContentBlockSchema } from "@modelcontextprotocol/core";
 import type { ConsentManager } from "./consent-manager.ts";
-import { ServerError, wrapError } from "./errors.ts";
+import { ConsentError, ServerError, wrapError } from "./errors.ts";
 import { extractToolAnnotations, formatAuthRequiredMessage, normalizeToolArguments } from "./utils.ts";
 import { buildHostHtmlTemplate, buildSandboxResourceCsp } from "./host-html-template.ts";
 import {
@@ -26,7 +26,7 @@ import { approvalBlockedResult, ensureToolCallApproved, isToolCallApprovalRequir
 import { callToolViaTaskSession } from "./mcp-tasks.ts";
 import { callToolPausingForElicitation } from "./elicitation-handler.ts";
 import { callToolAnsweringExecutorPauses } from "./executor-pauses.ts";
-import { extractUiToolVisibility, isUiToolCallableByApp, isUiToolVisibleToModel } from "./ui-tool-visibility.ts";
+import { extractUiToolVisibility, isUiToolCallableByApp } from "./ui-tool-visibility.ts";
 import { resourceNameToToolName } from "./resource-tools.ts";
 import {
   createUiModelContextUpdate,
@@ -59,6 +59,8 @@ const MAX_CONTEXT_UPDATES = 20;
 const MOSHI_DISCOVERY_PORT_START = 8377;
 const MOSHI_DISCOVERY_PORT_END = 8396;
 let nextMoshiDiscoveryPort = MOSHI_DISCOVERY_PORT_START;
+
+type UiHostProxyRequestBody = UiProxyRequestBody<Record<string, unknown>> & { consent?: boolean };
 
 export interface UiServerOptions {
   serverName: string;
@@ -116,6 +118,7 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
   let closeTimer: NodeJS.Timeout | null = null;
   let listenersClosed = false;
   let hostServed = false;
+  let stopWatchingConsent: (() => void) | undefined;
   let embeddedClose: { reason: string; done: Promise<void>; resolve(): void; timer: NodeJS.Timeout } | undefined;
 
   // Track messages from UI for retrieval
@@ -148,13 +151,6 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
       };
     }
   }
-
-  const isAppOnlyTool = (toolName: string): boolean => {
-    const toolDefinition = options.manager.getConnection(options.serverName)?.tools?.find((tool) => tool.name === toolName);
-    if (!toolDefinition) return false;
-    const visibility = extractUiToolVisibility(toolDefinition._meta);
-    return isUiToolCallableByApp(visibility) && !isUiToolVisibleToModel(visibility);
-  };
 
   const recordUiMessage = async (msgParams: UiMessageParams): Promise<void> => {
     const promptText = extractUiPromptText(msgParams);
@@ -315,6 +311,7 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
     log.debug("Session completed", { reason });
     pushEvent("session-complete", { reason });
     completed = true;
+    stopWatchingConsent?.();
     stopWatchdog();
     if (embeddedClose) {
       clearTimeout(embeddedClose.timer);
@@ -387,8 +384,6 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
           toolArgs: options.toolArgs,
           resource: options.resource,
           allowAttribute: resourceAllow,
-          requireToolConsent: options.consentManager.requiresPrompt(options.serverName),
-          cacheToolConsent: options.consentManager.shouldCacheConsent(),
           hostContext,
           embedded: options.embedded === true,
           sandboxProxyUrl,
@@ -455,7 +450,14 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
       touchHeartbeat();
 
       if (url.pathname === "/proxy/tools/call") {
-        options.consentManager.ensureApproved(options.serverName);
+        if (completed || embeddedClose) {
+          sendJson(res, 410, { ok: false, error: "MCP App session ended" });
+          return;
+        }
+        if (body.consent !== undefined && typeof body.consent !== "boolean") {
+          sendJson(res, 400, { ok: false, error: "Invalid tool consent decision" });
+          return;
+        }
         const callParams = params as CallToolRequest["params"];
         if (!callParams || typeof callParams.name !== "string" || !callParams.name.trim()) {
           sendJson(res, 400, { ok: false, error: "Invalid tools/call params" });
@@ -489,6 +491,32 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
           normalizedArguments = normalizeToolArguments(callParams.arguments, `tool "${callParams.name}" arguments`);
         } catch (error) {
           sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+          return;
+        }
+        // A trusted host submits consent with the specific call. Apply and consume
+        // it synchronously so another view cannot spend a per-call grant.
+        const { consentManager, serverName } = options;
+        if (body.consent !== undefined && consentManager.requiresPrompt(serverName)) {
+          consentManager.registerDecision(serverName, body.consent);
+        }
+        if (body.consent === false) {
+          sendJson(res, 200, { ok: true, result: {
+            isError: true,
+            content: [{ type: "text", text: "Tool call denied by user." }],
+          } });
+          return;
+        }
+        try {
+          consentManager.ensureApproved(serverName);
+        } catch (error) {
+          if (!(error instanceof ConsentError)) throw error;
+          // This response guarantees that the tool was not invoked. No other
+          // failure (including a tool error or an interrupted network) is retried.
+          sendJson(res, 403, {
+            ok: false,
+            error: error.message,
+            toolConsent: consentManager.shouldCacheConsent() ? "shared" : "per-call",
+          });
           return;
         }
         const callArgs = {
@@ -591,29 +619,10 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
         return;
       }
 
-      if (url.pathname === "/proxy/ui/consent") {
-        const approved = !!(params as { approved?: boolean }).approved;
-        options.consentManager.registerDecision(options.serverName, approved);
-        sendJson(res, 200, { ok: true, result: { approved } });
-        return;
-      }
-
-      if (url.pathname === "/proxy/ui/generated-tool-call-intent") {
-        const tool = typeof params.tool === "string" ? params.tool : undefined;
-        if (tool && isAppOnlyTool(tool)) {
-          log.debug("Ignored generated app-only tool call intent", { tool });
-        } else {
-          await recordUiMessage({
-            type: "intent",
-            intent: "call_tool",
-            params: {
-              ...(tool !== undefined ? { tool } : {}),
-              ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
-              ...(params.isError !== undefined ? { isError: params.isError } : {}),
-            },
-          });
-        }
-        sendJson(res, 200, { ok: true, result: {} });
+      if (url.pathname === "/proxy/ui/consent-status") {
+        sendJson(res, 200, { ok: true, result: {
+          granted: options.consentManager.shouldCacheConsent() && !options.consentManager.requiresPrompt(options.serverName),
+        } });
         return;
       }
 
@@ -861,6 +870,11 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
         sandboxProxyUrl = `http://localhost:${proxyPort}${SANDBOX_PROXY_PATH}`;
         log.debug("Servers started", { port: address.port, proxyPort });
         rememberMoshiDiscoveryPort(address.port);
+        if (options.embedded) {
+          stopWatchingConsent = options.consentManager.onSharedGrant((serverName) => {
+            if (serverName === options.serverName) pushEvent("consent-granted", {});
+          });
+        }
 
         const handle: UiServerHandle = {
           url: `http://localhost:${address.port}/?session=${sessionToken}`,
@@ -916,14 +930,14 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
 async function parseBody(
   req: IncomingMessage,
   res: ServerResponse,
-): Promise<UiProxyRequestBody<Record<string, unknown>> | null> {
+): Promise<UiHostProxyRequestBody | null> {
   try {
     const body = await readBody(req);
     if (!body || typeof body !== "object") {
       sendJson(res, 400, { ok: false, error: "Invalid request body" });
       return null;
     }
-    return body as UiProxyRequestBody<Record<string, unknown>>;
+    return body as UiHostProxyRequestBody;
   } catch (error) {
     sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : "Invalid body" });
     return null;
@@ -1007,7 +1021,7 @@ function validateTokenBody(
 function sendJson<T>(
   res: ServerResponse,
   status: number,
-  payload: UiProxyResult<T>,
+  payload: UiProxyResult<T> & { toolConsent?: "shared" | "per-call" },
 ): void {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",

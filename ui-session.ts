@@ -94,7 +94,9 @@ export function summarizeUiSessionResult(uiSession: UiSessionRuntime | null): Ui
   }
 
   if (uiSession.viewer === "workspace") {
-    return { message: "Interactive UI is open in The Workspace.", uiOpen: true, uiViewer: "workspace" };
+    return uiSession.windowOpen
+      ? { message: "Interactive UI is open in The Workspace.", uiOpen: true, uiViewer: "workspace" }
+      : { message: "The server requested closing the interactive UI.", uiOpen: false, uiViewer: "workspace" };
   }
 
   if (!uiSession.windowOpen) {
@@ -645,12 +647,17 @@ export async function maybeStartUiSession(
       ...(streamToken ? { requestMeta: { [UI_STREAM_REQUEST_META_KEY]: streamToken } } : {}),
       url: handle.url,
       viewer,
-      windowOpen,
+      get windowOpen() { return windowOpen; },
       isActive: () => active && ownsHandle(),
       sendToolResult: (result: CallToolResult) => {
         if (!active || !ownsHandle()) return;
         nextStreamSequence += 1;
         handle.sendToolResult(withStreamEnvelope(result, streamId, nextStreamSequence));
+        // This compatibility hint is scoped to an invocation, so only honor it for independent views.
+        if (embedded && result._meta?.["openai/closeWidget"] === true) {
+          windowOpen = false;
+          void closeEmbeddedView(handle, "tool_requested_close");
+        }
       },
       sendResultPatch: (result: CallToolResult) => {
         if (!active || !ownsHandle()) return;

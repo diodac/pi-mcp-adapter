@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import http from "node:http";
 import net from "node:net";
+import { runInNewContext } from "node:vm";
 import { startUiServer, type UiServerOptions, type UiServerHandle } from "../ui-server.ts";
 import type { McpServerManager } from "../server-manager.ts";
-import type { ConsentManager } from "../consent-manager.ts";
+import { ConsentManager } from "../consent-manager.ts";
 import type { McpConfig, UiResourceContent } from "../types.ts";
 import type { McpExtensionState } from "../state.ts";
 import { getToolApprovalIdentity, makeToolApprovalKey } from "../session-approvals.ts";
@@ -123,6 +124,60 @@ function connectSSE(
   });
 }
 
+// Run the served host module with just the browser interfaces it needs. Keep
+// HTTP/SSE real so this covers the template's behavior against the actual backend.
+async function loadHost(handle: UiServerHandle, confirm: () => boolean = () => false) {
+  const page = await request(handle.url);
+  expect(page.status).toBe(200);
+  const html = String(page.body);
+  const script = html.match(/<script type="module">\s*import [^\n]+;\n([\s\S]+?)<\/script>/)?.[1];
+  if (!script) throw new Error("Missing host module");
+  const noop = () => {};
+  const visible = new Set<string>();
+  const node = () => ({
+    addEventListener: noop,
+    style: {},
+    classList: { add: (value: string) => visible.add(value), remove: (value: string) => visible.delete(value) },
+    onclick: null as ((event: { isTrusted: boolean }) => void) | null,
+  });
+  const allow = node();
+  const deny = node();
+  const iframe = { ...node(), onload: noop, set src(_url: string) { this.onload(); } };
+  const nodes = new Map([
+    ["mcp-app", iframe], ["consent-overlay", html.includes('id="consent-overlay"') ? node() : null],
+    ["consent-allow", allow], ["consent-deny", deny],
+  ]);
+  const bridge = {
+    connect: async () => {}, setHostContext: noop, teardownResource: async () => {},
+    oncalltool: (_params: object): Promise<unknown> => { throw new Error("Missing tool handler"); },
+  };
+  let sse: Promise<{ close(): void }> | undefined;
+  const listeners = new Map<string, (event: { data: string }) => void>();
+  await runInNewContext(`(async () => {${script}})()`, {
+    AppBridge: function () { return bridge; }, PostMessageTransport: function () {},
+    EventSource: class {
+      constructor(endpoint: string) {
+        sse = connectSSE(new URL(endpoint, handle.url).href, (name, data) =>
+          listeners.get(name)?.({ data: JSON.stringify(data) }));
+      }
+      addEventListener(name: string, handler: (event: { data: string }) => void) { listeners.set(name, handler); }
+      close() { void sse?.then((stream) => stream.close()); }
+    },
+    document: { getElementById: (id: string) => nodes.has(id) ? nodes.get(id) : node(), addEventListener: noop, documentElement: { dataset: {} } },
+    window: { addEventListener: noop, matchMedia: () => ({ matches: false, addEventListener: noop }), close: noop, confirm },
+    fetch: (endpoint: string, init: RequestInit) => fetch(new URL(endpoint, handle.url), init),
+    location: new URL(handle.url), URL, URLSearchParams, setTimeout: noop, clearTimeout: noop, setInterval: noop,
+  });
+  const stream = await sse;
+  return {
+    call: (value: string) => bridge.oncalltool({ name: "some_tool", arguments: { value } }),
+    isPromptOpen: () => visible.has("visible"),
+    allow: () => allow.onclick?.({ isTrusted: true }),
+    deny: () => deny.onclick?.({ isTrusted: true }),
+    close: () => stream?.close(),
+  };
+}
+
 // Mock factories
 function createMockManager(overrides: Partial<McpServerManager> = {}): McpServerManager {
   return {
@@ -148,6 +203,7 @@ function createMockConsentManager(overrides: Partial<ConsentManager> = {}): Cons
     shouldCacheConsent: vi.fn().mockReturnValue(true),
     ensureApproved: vi.fn(),
     registerDecision: vi.fn(),
+    onSharedGrant: vi.fn(),
     ...overrides,
   } as unknown as ConsentManager;
 }
@@ -906,14 +962,17 @@ describe("UiServer", () => {
       expect(mockClient.callTool).not.toHaveBeenCalled();
     });
 
-    it("executes app-only tools without recording their synthetic call intent", async () => {
+    it.each([
+      ["app"],
+      ["model", "app"],
+    ].map((visibility) => ({ visibility })))("executes a tool with $visibility visibility once and rejects the removed intent endpoint", async ({ visibility }) => {
       const callTool = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "app result" }] });
       const onMessage = vi.fn();
       const manager = createMockManager({
         getConnection: vi.fn().mockReturnValue({
           status: "connected",
           client: { callTool },
-          tools: [{ name: "app_only", _meta: { ui: { visibility: ["app"] } } }],
+          tools: [{ name: "send_message", _meta: { ui: { visibility } } }],
         }),
       });
       handle = await startUiServer(createServerOptions({ manager, onMessage }));
@@ -922,20 +981,21 @@ describe("UiServer", () => {
         method: "POST",
         body: {
           token: handle.sessionToken,
-          params: { name: "app_only", arguments: { value: 1 } },
+          params: { name: "send_message", arguments: { value: 1 } },
         },
       });
       const message = await request(`http://localhost:${handle.port}/proxy/ui/generated-tool-call-intent`, {
         method: "POST",
         body: {
           token: handle.sessionToken,
-          params: { tool: "app_only", arguments: { value: 1 }, isError: false },
+          params: { tool: "send_message", arguments: { value: 1 }, isError: false },
         },
       });
 
       expect(call.body).toEqual({ ok: true, result: { content: [{ type: "text", text: "app result" }] } });
-      expect(callTool).toHaveBeenCalledWith({ name: "app_only", arguments: { value: 1 } }, { onprogress: expect.any(Function), resetTimeoutOnProgress: true });
-      expect(message.body).toEqual({ ok: true, result: {} });
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(callTool).toHaveBeenCalledWith({ name: "send_message", arguments: { value: 1 } }, { onprogress: expect.any(Function), resetTimeoutOnProgress: true });
+      expect(message.status).toBe(404);
       expect(handle.getSessionMessages().intents).toEqual([]);
       expect(onMessage).not.toHaveBeenCalled();
     });
@@ -1333,52 +1393,132 @@ describe("UiServer", () => {
     });
   });
 
-  describe("POST /proxy/ui/consent", () => {
-    it("rejects anonymous approval", async () => {
-      const consentManager = createMockConsentManager();
-      handle = await startUiServer(createServerOptions({ consentManager }));
+  describe("UI tool consent", () => {
+    const result = { content: [{ type: "text", text: "result" }] };
+    const denied = { isError: true, content: [{ type: "text", text: "Tool call denied by user." }] };
+    const views: Array<Awaited<ReturnType<typeof loadHost>>> = [];
+    const handles: UiServerHandle[] = [];
 
-      const res = await request(`http://localhost:${handle.port}/proxy/ui/consent`, {
-        method: "POST",
-        body: { params: { approved: true } },
-      });
+    async function openView(options: Partial<UiServerOptions>, confirm?: () => boolean) {
+      const viewHandle = await startUiServer(createServerOptions({ embedded: true, ...options }));
+      handles.push(viewHandle);
+      const view = await loadHost(viewHandle, confirm);
+      views.push(view);
+      return view;
+    }
 
-      expect(res.status).toBe(403);
-      expect(consentManager.registerDecision).not.toHaveBeenCalled();
+    afterEach(() => {
+      views.splice(0).forEach((view) => view.close());
+      handles.splice(0).forEach((viewHandle) => viewHandle.close("test-cleanup"));
     });
 
-    it("registers approval", async () => {
-      const consentManager = createMockConsentManager();
-      handle = await startUiServer(createServerOptions({ consentManager }));
+    it("dismisses other pending prompts and skips consent for later requests from preloaded views", async () => {
+      const persist = vi.fn();
+      const consentManager = new ConsentManager("once-per-server", persist);
+      const manager = createMockManager();
+      const callTool = manager.getConnection("test-server")!.client.callTool;
+      const first = await openView({ consentManager, manager });
+      const second = await openView({ consentManager, manager });
+      const idle = await openView({ consentManager, manager });
 
-      const res = await request(`http://localhost:${handle.port}/proxy/ui/consent`, {
-        method: "POST",
-        body: {
-          token: handle.sessionToken,
-          params: { approved: true },
-        },
-      });
-
-      expect(res.status).toBe(200);
-      expect(res.body).toEqual({ ok: true, result: { approved: true } });
-      expect(consentManager.registerDecision).toHaveBeenCalledWith("test-server", true);
+      const calls = [first.call("first"), second.call("second")];
+      await vi.waitFor(() => expect([first.isPromptOpen(), second.isPromptOpen()]).toEqual([true, true]));
+      expect(callTool).not.toHaveBeenCalled();
+      first.allow();
+      await expect(Promise.all(calls)).resolves.toEqual([result, result]);
+      expect(second.isPromptOpen()).toBe(false);
+      await expect(idle.call("idle")).resolves.toEqual(result);
+      expect(idle.isPromptOpen()).toBe(false);
+      expect(callTool).toHaveBeenCalledTimes(3);
+      expect(persist).toHaveBeenCalledTimes(1);
     });
 
-    it("registers denial", async () => {
-      const consentManager = createMockConsentManager();
-      handle = await startUiServer(createServerOptions({ consentManager }));
+    it("keeps denials and grants scoped to the requesting server and Pi session", async () => {
+      const consentManager = new ConsentManager();
+      const manager = createMockManager();
+      const callTool = manager.getConnection("test-server")!.client.callTool;
+      const first = await openView({ consentManager, manager });
+      const otherServer = await openView({ serverName: "other-server", consentManager, manager });
+      const otherSession = await openView({ consentManager: new ConsentManager(), manager });
 
-      const res = await request(`http://localhost:${handle.port}/proxy/ui/consent`, {
-        method: "POST",
-        body: {
-          token: handle.sessionToken,
-          params: { approved: false },
-        },
+      const calls = [first.call("deny first"), otherServer.call("other server"), otherSession.call("other session")];
+      await vi.waitFor(() => expect(views.every((view) => view.isPromptOpen())).toBe(true));
+      first.deny();
+      await expect(calls[0]).resolves.toEqual(denied);
+      expect(callTool).not.toHaveBeenCalled();
+      const retry = first.call("explicitly allow a later request");
+      await vi.waitFor(() => expect(first.isPromptOpen()).toBe(true));
+      first.allow();
+      await expect(retry).resolves.toEqual(result);
+      expect([otherServer.isPromptOpen(), otherSession.isPromptOpen()]).toEqual([true, true]);
+      otherServer.deny();
+      otherSession.deny();
+      await expect(Promise.all(calls.slice(1))).resolves.toEqual([denied, denied]);
+      expect(callTool).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not share per-call approvals, even across concurrent embedded requests", async () => {
+      const consentManager = new ConsentManager("always");
+      const first = await openView({ consentManager });
+      const second = await openView({ consentManager });
+      const calls = [first.call("allow"), second.call("deny")];
+      await vi.waitFor(() => expect([first.isPromptOpen(), second.isPromptOpen()]).toEqual([true, true]));
+      first.allow();
+      await expect(calls[0]).resolves.toEqual(result);
+      expect(second.isPromptOpen()).toBe(true);
+      second.deny();
+      await expect(calls[1]).resolves.toEqual(denied);
+    });
+
+    it("does not repeat tools on either a tool error result or a proxy failure", async () => {
+      const manager = createMockManager();
+      const callTool = vi.mocked(manager.getConnection("test-server")!.client.callTool);
+      callTool.mockResolvedValueOnce({ ...result, isError: true }).mockRejectedValueOnce(new Error("Upstream connection lost"));
+      const onMessage = vi.fn();
+      const view = await openView({ manager, onMessage, consentManager: new ConsentManager("never") });
+      await expect(view.call("tool error")).resolves.toEqual({ ...result, isError: true });
+      await expect(view.call("proxy failure")).rejects.toThrow("Upstream connection lost");
+      expect(callTool).toHaveBeenCalledTimes(2);
+      expect(onMessage).not.toHaveBeenCalled();
+    });
+
+    it("still applies approveTools after the app gets server consent", async () => {
+      const manager = createMockManager();
+      const consentManager = new ConsentManager();
+      const view = await openView({
+        manager, consentManager,
+        config: { settings: { approveTools: true }, mcpServers: { "test-server": { command: "demo" } } },
       });
+      const call = view.call("blocked by separate policy");
+      await vi.waitFor(() => expect(view.isPromptOpen()).toBe(true));
+      view.allow();
+      await expect(call).resolves.toMatchObject({ details: { error: "approval_required" } });
+      expect(consentManager.requiresPrompt("test-server")).toBe(false);
+      expect(manager.getConnection("test-server")!.client.callTool).not.toHaveBeenCalled();
+    });
 
-      expect(res.status).toBe(200);
-      expect(res.body).toEqual({ ok: true, result: { approved: false } });
-      expect(consentManager.registerDecision).toHaveBeenCalledWith("test-server", false);
+    it("supports the standalone confirmation and reuses the backend grant", async () => {
+      const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+      const view = await openView({ embedded: false, consentManager: new ConsentManager() }, confirm);
+      await expect(view.call("denied")).resolves.toEqual(denied);
+      await expect(view.call("allowed")).resolves.toEqual(result);
+      await expect(view.call("no new prompt")).resolves.toEqual(result);
+      expect(confirm).toHaveBeenCalledTimes(2);
+    });
+
+    it("rejects anonymous approval and ignores an app's attempt to pass its own consent", async () => {
+      const consentManager = new ConsentManager();
+      handle = await startUiServer(createServerOptions({ consentManager }));
+      const endpoint = new URL("/proxy/tools/call", handle.url).href;
+      const anonymous = await request(endpoint, { method: "POST", body: { params: { name: "some_tool" }, consent: true } });
+      expect(anonymous.status).toBe(403);
+      const forged = await request(endpoint, {
+        method: "POST",
+        body: { token: handle.sessionToken, params: { name: "some_tool", consent: true } },
+      });
+      expect(forged.status).toBe(403);
+      expect(forged.body).toMatchObject({ ok: false, toolConsent: "shared" });
+      expect(consentManager.requiresPrompt("test-server")).toBe(true);
     });
   });
 
@@ -1426,27 +1566,6 @@ describe("UiServer", () => {
 
       expect(handle.getSessionMessages().intents).toEqual([{ intent: "call_tool", params: { tool: "business_action" } }]);
       expect(onMessage).toHaveBeenCalledWith(params);
-    });
-
-    it("tracks and forwards generated call intents for tools visible to both app and model", async () => {
-      const onMessage = vi.fn();
-      const manager = createMockManager({
-        getConnection: vi.fn().mockReturnValue({
-          status: "connected",
-          client: { callTool: vi.fn() },
-          tools: [{ name: "both", _meta: { ui: { visibility: ["model", "app"] } } }],
-        }),
-      });
-      handle = await startUiServer(createServerOptions({ manager, onMessage }));
-      const expected = { type: "intent", intent: "call_tool", params: { tool: "both", isError: false } };
-
-      await request(`http://localhost:${handle.port}/proxy/ui/generated-tool-call-intent`, {
-        method: "POST",
-        body: { token: handle.sessionToken, params: { tool: "both", isError: false } },
-      });
-
-      expect(handle.getSessionMessages().intents).toEqual([{ intent: "call_tool", params: { tool: "both", isError: false } }]);
-      expect(onMessage).toHaveBeenCalledWith(expected);
     });
 
     it("tracks notification messages", async () => {
