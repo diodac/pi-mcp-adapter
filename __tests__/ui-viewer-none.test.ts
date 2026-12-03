@@ -349,6 +349,35 @@ describe("embedded view closure requested by a tool result", () => {
   });
 });
 
+describe("embedded view policy", () => {
+  it.each(["proxy", "direct"] as const)("skips a filtered %s view before loading its resource", async (path) => {
+    const { state, callTool } = makeState();
+    const shouldOpen = vi.fn(async () => false);
+    const open = vi.fn();
+    state.approvalEvents = {
+      emit(event: string, host: object) {
+        if (event === "workspace:mcp-apps:host:v1") Object.assign(host, { shouldOpen, open });
+      },
+    };
+    const direct = createDirectToolExecutor(
+      () => state,
+      () => null,
+      { serverName: "demo", originalName: "app", prefixedName: "demo_app", description: "App", uiResourceUri: "ui://app" },
+    );
+    const result = path === "proxy"
+      ? await executeCall(state, "demo_app", {}, "demo")
+      : await direct("call-1", {}, undefined as any, () => {}, undefined as any);
+
+    expect(textOf(result)).toBe("tool output");
+    expect(shouldOpen).toHaveBeenCalledExactlyOnceWith("demo", "app");
+    expect(callTool).toHaveBeenCalledOnce();
+    expect(state.uiResourceHandler.readUiResource).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(state.ui.notify).not.toHaveBeenCalled();
+    expect(state.openBrowser).not.toHaveBeenCalled();
+  });
+});
+
 describe("per-server openUi: false", () => {
   it.each(["proxy", "direct"])("runs the %s tool call with an inline result and no UI session", async (path) => {
     const { state, callTool } = makeState();

@@ -9,7 +9,7 @@ import { throwIfAborted } from "./abort.ts";
 import { formatSchema } from "./tool-metadata.ts";
 import { resolveMcpResultContent, transformMcpResourceContents } from "./tool-registrar.ts";
 import { guardMcpOutput, guardMcpText, guardedMcpDetails, resolveMcpOutputGuardOptions } from "./mcp-output-guard.ts";
-import { maybeStartUiSession, summarizeUiSessionResult, type UiSessionRuntime } from "./ui-session.ts";
+import { maybeStartUiSession, resolveToolUi, summarizeUiSessionResult, type UiSessionRuntime } from "./ui-session.ts";
 import { isServerDisabled } from "./types.ts";
 import { authenticate } from "./mcp-auth-flow.ts";
 import { formatAuthRequiredMessage, normalizeToolArguments, resolveServerUrl, supportsOAuth, withToolCallIdMeta } from "./utils.ts";
@@ -303,14 +303,14 @@ export function createDirectToolExecutor(
         };
       }
 
-      // openUi: false runs the tool as if it declared no UI.
-      const hasUi = !!spec.uiResourceUri && state.config.mcpServers[spec.serverName]?.openUi !== false;
-      uiSession = hasUi
+      const toolUi = await resolveToolUi(state, spec.serverName, spec.originalName, spec.uiResourceUri);
+      uiSession = toolUi
         ? await maybeStartUiSession(state, {
             serverName: spec.serverName,
             toolName: spec.originalName,
             toolArgs: normalizedParams,
-            uiResourceUri: spec.uiResourceUri!,
+            uiResourceUri: toolUi.resourceUri,
+            host: toolUi.host,
             ...(spec.uiStreamMode !== undefined ? { streamMode: spec.uiStreamMode } : {}),
             ...(signal ? { signal } : {}),
             onNeedsAuth: recoverAuthConnection,
@@ -332,7 +332,7 @@ export function createDirectToolExecutor(
         });
       };
       // Only a call the model made goes to the background; code callers and the MCP-UI and Executor flows need the value itself.
-      const backgroundTasks = state.calledByModel?.(toolCallId) === true && !hasUi && spec.executorPath === undefined
+      const backgroundTasks = state.calledByModel?.(toolCallId) === true && !toolUi && spec.executorPath === undefined
         ? state.backgroundTasks
         : undefined;
       let startedTask: StartedTask | undefined;
@@ -397,7 +397,7 @@ export function createDirectToolExecutor(
         };
       }
 
-      if (hasUi) {
+      if (toolUi) {
         const uiSummary = summarizeUiSessionResult(uiSession);
         const guarded = await guardResult(result, `\n\n${uiSummary.message}`);
         return {
