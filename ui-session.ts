@@ -4,14 +4,12 @@ import net from "node:net";
 import { UrlElicitationRequiredError, type CallToolResult } from "@modelcontextprotocol/client";
 import type { McpExtensionState } from "./state.ts";
 import {
-  createUiModelContextUpdate,
   extractUiPromptText,
   UI_STREAM_HOST_CONTEXT_KEY,
   UI_STREAM_REQUEST_META_KEY,
   UI_STREAM_STRUCTURED_CONTENT_KEY,
   type UiHostContext,
   type UiMessageParams,
-  type UiModelContextParams,
   type UiStreamMode,
 } from "./types.ts";
 import { logger } from "./logger.ts";
@@ -51,6 +49,16 @@ async function closeEmbeddedView(handle: UiServerHandle, reason: string): Promis
 
 export async function closeEmbeddedUiSessions(state: McpExtensionState, reason: string): Promise<void> {
   await Promise.all(Array.from(embeddedSessions.get(state) ?? [], (handle) => closeEmbeddedView(handle, reason)));
+}
+
+export function getActiveUiModelContext(state: McpExtensionState): string[] {
+  const views = [...(embeddedSessions.get(state) ?? [])];
+  if (state.uiServer) views.push(state.uiServer);
+  return views.flatMap((view) => {
+    const update = view.getSessionMessages().contexts[0];
+    if (!update) return [];
+    return [`${JSON.stringify({ server: view.serverName, tool: view.toolName })}: ${update.summary}`];
+  });
 }
 
 function getEmbeddedSessions(state: McpExtensionState): Set<UiServerHandle> {
@@ -437,26 +445,6 @@ export async function maybeStartUiSession(
           if (text && state.ui) {
             state.ui.notify(`[${request.serverName}] ${text}`, "info");
           }
-        }
-      },
-
-      onContextUpdate: (params: UiModelContextParams) => {
-        const update = createUiModelContextUpdate(params);
-        log.debug("Model context update from UI", {
-          hasContent: !!params.content,
-          hasStructured: !!params.structuredContent,
-          hasUpdate: !!update,
-        });
-        if (update && state.sendMessage) {
-          state.sendMessage(
-            {
-              customType: "mcp-ui-context",
-              content: [{ type: "text", text: `User submitted model context from ${request.serverName} UI:\n${update.summary}` }],
-              display: true,
-              details: { server: request.serverName, tool: request.toolName, context: update },
-            },
-            { triggerTurn: true },
-          );
         }
       },
 

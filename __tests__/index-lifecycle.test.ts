@@ -3366,6 +3366,33 @@ describe("mcpAdapter session lifecycle", () => {
     expect(mocks.initializeMcp).toHaveBeenCalledTimes(initializes ? 1 : 0);
   });
 
+  it("adds current MCP App context only to the model request", async () => {
+    const config = { mcpServers: { demo: { command: "demo", lifecycle: "eager" } } };
+    mocks.loadMcpConfig.mockReturnValue(config);
+    const initializedState = createState();
+    initializedState.config = config;
+    const context = (summary: string) => ({ contexts: [{ summary, truncated: false }] });
+    initializedState.uiServer = {
+      serverName: "demo", toolName: "app", getSessionMessages: vi.fn(() => context("first selection")), close: vi.fn(),
+    };
+    mocks.initializeMcp.mockResolvedValue(initializedState);
+    const { handlers } = await loadAdapter();
+    await handlers.get("session_start")?.({}, { hasUI: false });
+    await vi.waitFor(() => expect(mocks.updateStatusBar).toHaveBeenCalledWith(initializedState));
+    const messages = [{ role: "user", content: [{ type: "text", text: "Explain the selection" }] }];
+    const project = () => handlers.get("context")?.({ messages }, {});
+    expect(project()).toEqual({ messages: [expect.objectContaining({
+      role: "custom", customType: "mcp-ui-context", display: false, content: expect.stringContaining("first selection"),
+    }), messages[0]] });
+    expect(messages).toHaveLength(1);
+
+    initializedState.uiServer.getSessionMessages.mockReturnValue(context("new selection"));
+    expect(JSON.stringify(project())).toContain("new selection");
+    expect(JSON.stringify(project())).not.toContain("first selection");
+    initializedState.uiServer = null;
+    expect(project()).toBeUndefined();
+  });
+
   it("lets live runtime status overwrite the provisional deferred footer on first use", async () => {
     const definition = { command: "demo" };
     cacheLazyServer(definition);

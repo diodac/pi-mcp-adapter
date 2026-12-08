@@ -300,6 +300,7 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
     });
     document.documentElement.dataset.theme = viewContext().theme;
 
+    // Leave display-mode requests to AppBridge: this view always stays in its current mode.
     const bridge = new AppBridge(
       null,
       { name: "pi", version: "1.0.0" },
@@ -382,7 +383,6 @@ export function buildHostHtmlTemplate(input: HostHtmlTemplateInput): string {
       }
     });
     bridge.ondownloadfile = async (params) => post("/proxy/ui/download-file", params);
-    bridge.onrequestdisplaymode = async (params) => post("/proxy/ui/request-display-mode", params);
     bridge.onopenlink = async (params) => {
       const result = await post("/proxy/ui/open-link", params);
       if (!result.isError) {

@@ -34,9 +34,6 @@ import {
   getVisualizationStreamEnvelope,
   isServerDisabled,
   type McpConfig,
-  type UiDisplayMode,
-  type UiDisplayModeRequest,
-  type UiDisplayModeResult,
   type UiHostContext,
   type UiMessageParams,
   type UiModelContextParams,
@@ -55,7 +52,6 @@ const MAX_BODY_SIZE = 2 * 1024 * 1024;
 const ABANDONED_GRACE_MS = 60_000;
 const WATCHDOG_INTERVAL_MS = 5_000;
 const MAX_EVENT_LOG = 128;
-const MAX_CONTEXT_UPDATES = 20;
 const MOSHI_DISCOVERY_PORT_START = 8377;
 const MOSHI_DISCOVERY_PORT_END = 8396;
 let nextMoshiDiscoveryPort = MOSHI_DISCOVERY_PORT_START;
@@ -86,7 +82,6 @@ export interface UiServerOptions {
   sessionToken?: string;
   port?: number;
   onMessage?: (params: UiMessageParams) => Promise<void> | void;
-  onContextUpdate?: (params: UiModelContextParams) => Promise<void> | void;
   onComplete?: (reason: string) => void;
 }
 
@@ -107,7 +102,6 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
   let completed = false;
   let lastHeartbeatAt = Date.now();
   let watchdog: NodeJS.Timeout | null = null;
-  let currentDisplayMode: UiDisplayMode = options.hostContext?.displayMode ?? "inline";
   let nextEventId = 1;
   const eventLog: Array<{ id: number; name: string; payload: unknown }> = [];
   let latestCheckpointEventId: number | undefined;
@@ -130,10 +124,11 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
   };
 
   const hostContext: UiHostContext = {
-    displayMode: currentDisplayMode,
-    availableDisplayModes: ["inline", "fullscreen", "pip"],
     platform: "desktop",
     ...options.hostContext,
+    // The view stays embedded in its host document; neither viewer has a mode switch.
+    displayMode: "inline",
+    availableDisplayModes: ["inline"],
     // Only include toolInfo if caller provides full tool definition with inputSchema
     // The App validates toolInfo.tool.inputSchema as required object
   };
@@ -633,6 +628,10 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
       }
 
       if (url.pathname === "/proxy/ui/context") {
+        if (completed || embeddedClose) {
+          sendJson(res, 410, { ok: false, error: "MCP App session ended" });
+          return;
+        }
         const content = params.content;
         const structuredContent = params.structuredContent;
         if (
@@ -647,14 +646,8 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
           ...(structuredContent !== undefined ? { structuredContent: structuredContent as Record<string, unknown> } : {}),
         };
         const update = createUiModelContextUpdate(ctxParams);
-        if (update) {
-          sessionMessages.contexts.push(update);
-          while (sessionMessages.contexts.length > MAX_CONTEXT_UPDATES) {
-            sessionMessages.contexts.shift();
-          }
-        }
+        sessionMessages.contexts = update ? [update] : [];
         log.debug("UI context update", { hasContent: !!ctxParams.content, hasUpdate: !!update });
-        await options.onContextUpdate?.(ctxParams);
         sendJson(res, 200, { ok: true, result: {} });
         return;
       }
@@ -677,20 +670,6 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
 
       if (url.pathname === "/proxy/ui/download-file") {
         sendJson(res, 200, { ok: true, result: { isError: true } });
-        return;
-      }
-
-      if (url.pathname === "/proxy/ui/request-display-mode") {
-        const displayParams = params as UiDisplayModeRequest;
-        const requested = displayParams?.mode;
-        const available = hostContext.availableDisplayModes ?? ["inline"];
-        if (requested && available.includes(requested)) {
-          currentDisplayMode = requested;
-        }
-        hostContext.displayMode = currentDisplayMode;
-        pushEvent("host-context", { displayMode: currentDisplayMode });
-        const result: UiDisplayModeResult = { mode: currentDisplayMode };
-        sendJson(res, 200, { ok: true, result });
         return;
       }
 
@@ -904,7 +883,8 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
           sendResourceUpdated: (uri: string) => {
             pushEvent("resource-updated", { uri });
           },
-          sendHostContext: (context: UiHostContext) => {
+          sendHostContext: ({ displayMode: _mode, availableDisplayModes: _modes, ...context }: UiHostContext) => {
+            if (!Object.keys(context).length) return;
             Object.assign(hostContext, context);
             pushEvent("host-context", context);
           },

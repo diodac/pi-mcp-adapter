@@ -502,40 +502,4 @@ describe("MCP UI Integration", () => {
     });
   });
 
-  describe("Display Mode Changes", () => {
-    it("allows switching display modes", async () => {
-      const manager = createIntegrationManager();
-      const consentManager = new ConsentManager("never");
-      
-      handle = await startUiServer({
-        serverName: "test-server",
-        toolName: "test_tool",
-        toolArgs: {},
-        resource: {
-          uri: "ui://test/app",
-          html: "<h1>App</h1>",
-          mimeType: "text/html",
-          meta: { permissions: [] },
-        },
-        manager,
-        consentManager,
-        hostContext: {
-          displayMode: "inline",
-          availableDisplayModes: ["inline", "fullscreen", "pip"],
-        },
-      });
-
-      // Request fullscreen
-      const res = await request(`http://localhost:${handle.port}/proxy/ui/request-display-mode`, {
-        method: "POST",
-        body: {
-          token: handle.sessionToken,
-          params: { mode: "fullscreen" },
-        },
-      });
-
-      expect(res.status).toBe(200);
-      expect((res.body as { result: { mode: string } }).result.mode).toBe("fullscreen");
-    });
-  });
 });

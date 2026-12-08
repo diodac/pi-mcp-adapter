@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 import { startUiServer, type UiServerOptions, type UiServerHandle } from "../ui-server.ts";
 import type { McpServerManager } from "../server-manager.ts";
 import { ConsentManager } from "../consent-manager.ts";
-import type { McpConfig, UiResourceContent } from "../types.ts";
+import type { McpConfig, UiModelContextParams, UiResourceContent } from "../types.ts";
 import type { McpExtensionState } from "../state.ts";
 import { getToolApprovalIdentity, makeToolApprovalKey } from "../session-approvals.ts";
 
@@ -772,7 +772,7 @@ describe("UiServer", () => {
       expect(cancelled?.data).toEqual({ reason: "user cancelled" });
     });
 
-    it("receives host-context event when sent", async () => {
+    it("receives host-context updates without changing the fixed display mode", async () => {
       handle = await startUiServer(createServerOptions());
       const url = `http://localhost:${handle.port}/events?session=${handle.sessionToken}`;
 
@@ -782,13 +782,13 @@ describe("UiServer", () => {
       });
 
       await new Promise((r) => setTimeout(r, 50));
-      handle.sendHostContext({ displayMode: "fullscreen" });
+      handle.sendHostContext({ theme: "dark", displayMode: "fullscreen", availableDisplayModes: ["inline", "fullscreen"] });
       await new Promise((r) => setTimeout(r, 50));
       sse.close();
 
       const ctx = events.find((e) => e.name === "host-context");
       expect(ctx).toBeTruthy();
-      expect(ctx?.data).toEqual({ displayMode: "fullscreen" });
+      expect(ctx?.data).toEqual({ theme: "dark" });
     });
   });
 
@@ -1638,54 +1638,16 @@ describe("UiServer", () => {
     });
   });
 
-  describe("POST /proxy/ui/request-display-mode", () => {
-    it("changes display mode to fullscreen", async () => {
-      handle = await startUiServer(createServerOptions());
+  it.each([true, false])("advertises only the embedded display mode (Workspace embedding: %s)", async (embedded) => {
+    handle = await startUiServer(createServerOptions({
+      embedded,
+      hostContext: { displayMode: "fullscreen", availableDisplayModes: ["fullscreen", "pip"], locale: "pl" },
+    }));
 
-      const res = await request(`http://localhost:${handle.port}/proxy/ui/request-display-mode`, {
-        method: "POST",
-        body: {
-          token: handle.sessionToken,
-          params: { mode: "fullscreen" },
-        },
-      });
-
-      expect(res.status).toBe(200);
-      expect(res.body).toEqual({ ok: true, result: { mode: "fullscreen" } });
-    });
-
-    it("changes display mode to pip", async () => {
-      handle = await startUiServer(createServerOptions());
-
-      const res = await request(`http://localhost:${handle.port}/proxy/ui/request-display-mode`, {
-        method: "POST",
-        body: {
-          token: handle.sessionToken,
-          params: { mode: "pip" },
-        },
-      });
-
-      expect(res.status).toBe(200);
-      expect(res.body).toEqual({ ok: true, result: { mode: "pip" } });
-    });
-
-    it("rejects unavailable mode", async () => {
-      handle = await startUiServer(createServerOptions({
-        hostContext: { displayMode: "inline", availableDisplayModes: ["inline"] },
-      }));
-
-      const res = await request(`http://localhost:${handle.port}/proxy/ui/request-display-mode`, {
-        method: "POST",
-        body: {
-          token: handle.sessionToken,
-          params: { mode: "fullscreen" },
-        },
-      });
-
-      // Should return current mode, not requested
-      expect(res.status).toBe(200);
-      expect((res.body as { result: { mode: string } }).result.mode).toBe("inline");
-    });
+    const res = await request(handle.url);
+    expect(res.status).toBe(200);
+    expect(res.body).toContain('"displayMode":"inline","availableDisplayModes":["inline"]');
+    expect(res.body).toContain('"locale":"pl"');
   });
 
   describe("POST /proxy/ui/heartbeat", () => {
@@ -1790,30 +1752,30 @@ describe("UiServer", () => {
   });
 
   describe("POST /proxy/ui/context", () => {
-    it("stores and forwards context updates", async () => {
-      const onContextUpdate = vi.fn();
-      handle = await startUiServer(createServerOptions({ onContextUpdate }));
+    it("replaces the full context and accepts an empty update to clear it", async () => {
+      handle = await startUiServer(createServerOptions());
+      const post = async (params: UiModelContextParams) => {
+        const res = await request(`http://localhost:${handle.port}/proxy/ui/context`, {
+          method: "POST",
+          body: { token: handle.sessionToken, params },
+        });
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual({ ok: true, result: {} });
+      };
 
-      const res = await request(`http://localhost:${handle.port}/proxy/ui/context`, {
-        method: "POST",
-        body: {
-          token: handle.sessionToken,
-          params: { content: [{ type: "text", text: "some context data" }] },
-        },
-      });
-
-      expect(res.status).toBe(200);
-      expect(onContextUpdate).toHaveBeenCalledWith({ content: [{ type: "text", text: "some context data" }] });
+      await post({ content: [{ type: "text", text: "previous context" }] });
+      await post({ structuredContent: { selected: "latest" } });
       expect(handle.getSessionMessages().contexts).toEqual([{
-        payload: { content: [{ type: "text", text: "some context data" }] },
-        summary: '{"content":[{"type":"text","text":"some context data"}]}',
+        payload: { structuredContent: { selected: "latest" } },
+        summary: '{"structuredContent":{"selected":"latest"}}',
         truncated: false,
       }]);
+      await post({ content: [], structuredContent: {} });
+      expect(handle.getSessionMessages().contexts).toEqual([]);
     });
 
     it("rejects malformed context updates", async () => {
-      const onContextUpdate = vi.fn();
-      handle = await startUiServer(createServerOptions({ onContextUpdate }));
+      handle = await startUiServer(createServerOptions());
 
       const res = await request(`http://localhost:${handle.port}/proxy/ui/context`, {
         method: "POST",
@@ -1825,7 +1787,6 @@ describe("UiServer", () => {
 
       expect(res.status).toBe(400);
       expect(res.body).toEqual({ ok: false, error: "Invalid update-model-context params" });
-      expect(onContextUpdate).not.toHaveBeenCalled();
       expect(handle.getSessionMessages().contexts).toEqual([]);
     });
 

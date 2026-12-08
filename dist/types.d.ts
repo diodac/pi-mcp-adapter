@@ -146,9 +146,10 @@ export interface UiServerHandle {
     sessionToken: string;
     serverName: string;
     toolName: string;
-    viewer?: "browser" | "glimpse" | "orca" | "suppressed";
+    viewer?: "browser" | "glimpse" | "orca" | "suppressed" | "workspace";
     windowOpen?: boolean;
     close: (reason?: string) => void;
+    closeGracefully?: (reason: string) => Promise<void>;
     sendToolInput: (args: Record<string, unknown>) => void;
     sendToolResult: (result: CallToolResult) => void;
     sendResultPatch: (result: CallToolResult) => void;
@@ -197,6 +198,7 @@ export interface UiSessionMessages {
         intent: string;
         params?: Record<string, unknown>;
     }>;
+    /** The latest model context from this view, or empty if the view cleared it. */
     contexts: UiModelContextUpdate[];
 }
 export interface UiModelContextUpdate {
@@ -211,13 +213,6 @@ export interface UiModelContextParams {
 export declare function createUiModelContextUpdate(params: UiModelContextParams, maxChars?: number): UiModelContextUpdate | undefined;
 export interface UiOpenLinkResult {
     isError?: boolean;
-    [key: string]: unknown;
-}
-export interface UiDisplayModeRequest {
-    mode?: UiDisplayMode;
-}
-export interface UiDisplayModeResult {
-    mode: UiDisplayMode;
     [key: string]: unknown;
 }
 export interface McpContent {

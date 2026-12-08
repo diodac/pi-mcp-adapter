@@ -330,6 +330,7 @@ export interface UiSessionMessages {
   prompts: string[];
   notifications: string[];
   intents: Array<{ intent: string; params?: Record<string, unknown> }>;
+  /** The latest model context from this view, or empty if the view cleared it. */
   contexts: UiModelContextUpdate[];
 }
 
@@ -345,10 +346,14 @@ export interface UiModelContextParams {
 }
 
 export function createUiModelContextUpdate(params: UiModelContextParams, maxChars = 12_000): UiModelContextUpdate | undefined {
-  const payload = Object.fromEntries(
-    Object.entries(params).filter(([, value]) => value !== undefined),
-  );
-  if (Object.keys(payload).length === 0) return undefined;
+  const { content, structuredContent } = params;
+  const hasContent = Boolean(content?.length);
+  const hasStructuredContent = structuredContent !== undefined && Object.keys(structuredContent).length > 0;
+  if (!hasContent && !hasStructuredContent) return undefined;
+  const payload = {
+    ...(hasContent ? { content } : {}),
+    ...(hasStructuredContent ? { structuredContent } : {}),
+  };
 
   const serialized = JSON.stringify(payload);
   if (serialized.length <= maxChars) {
@@ -363,15 +368,6 @@ export function createUiModelContextUpdate(params: UiModelContextParams, maxChar
 
 export interface UiOpenLinkResult {
   isError?: boolean;
-  [key: string]: unknown;
-}
-
-export interface UiDisplayModeRequest {
-  mode?: UiDisplayMode;
-}
-
-export interface UiDisplayModeResult {
-  mode: UiDisplayMode;
   [key: string]: unknown;
 }
 

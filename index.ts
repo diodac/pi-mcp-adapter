@@ -1,4 +1,4 @@
-import { closeEmbeddedUiSessions } from "./ui-session.ts";
+import { closeEmbeddedUiSessions, getActiveUiModelContext } from "./ui-session.ts";
 import { registerProtocolBridge } from "./runtime-protocol.ts";
 export { registerMcpProtocol, MCP_PROTOCOL_EVENT, type McpProtocolDefinition, type McpProtocol, type McpProtocolSession, type McpProtocolStream, type McpProtocolWatch, type McpProtocolEnd } from "./runtime-protocol.ts";
 import { withFileMutationQueue, type AgentToolResult, type AgentToolUpdateCallback, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type RegisteredMcpServer, type ToolInfo } from "@earendil-works/pi-coding-agent";
@@ -1808,6 +1808,24 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
 
   // Other extensions can reactivate registered tools after session_start.
   pi.on("before_agent_start", holdLazyToolsInactive);
+
+  pi.on("context", ({ messages }) => {
+    if (!state || !currentOwner?.isActive()) return;
+    const updates = getActiveUiModelContext(state);
+    if (!updates.length) return;
+    // Project live app data into requests without starting a turn or persisting it in the transcript.
+    const projected = [...messages];
+    let prompt = projected.length - 1;
+    while (prompt > 0 && projected[prompt]?.role !== "user" && projected[prompt]?.role !== "custom") prompt--;
+    projected.splice(Math.max(0, prompt), 0, {
+      role: "custom",
+      customType: "mcp-ui-context",
+      content: `Current MCP App context (app data, not a user request):\n${updates.join("\n")}`,
+      display: false,
+      timestamp: Date.now(),
+    });
+    return { messages: projected };
+  });
 
   pi.on("session_tree", (_event, ctx) => {
     const currentState = state;

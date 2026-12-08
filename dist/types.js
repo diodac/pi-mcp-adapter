@@ -54,9 +54,15 @@ export function parseUiPromptHandoff(prompt) {
     }
 }
 export function createUiModelContextUpdate(params, maxChars = 12_000) {
-    const payload = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
-    if (Object.keys(payload).length === 0)
+    const { content, structuredContent } = params;
+    const hasContent = Boolean(content?.length);
+    const hasStructuredContent = structuredContent !== undefined && Object.keys(structuredContent).length > 0;
+    if (!hasContent && !hasStructuredContent)
         return undefined;
+    const payload = {
+        ...(hasContent ? { content } : {}),
+        ...(hasStructuredContent ? { structuredContent } : {}),
+    };
     const serialized = JSON.stringify(payload);
     if (serialized.length <= maxChars) {
         return { payload, summary: serialized, truncated: false };

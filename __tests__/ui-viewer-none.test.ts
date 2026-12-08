@@ -4,7 +4,8 @@ import type { CallToolResult } from "@modelcontextprotocol/client";
 import { ConsentManager } from "../consent-manager.ts";
 import { createDirectToolExecutor } from "../direct-tools.ts";
 import { executeCall } from "../proxy-modes.ts";
-import { maybeStartUiSession } from "../ui-session.ts";
+import { getActiveUiModelContext, maybeStartUiSession } from "../ui-session.ts";
+import type { UiMessageParams, UiModelContextParams } from "../types.ts";
 
 const glimpseMocks = vi.hoisted(() => ({
   isGlimpseAvailable: vi.fn(() => true),
@@ -167,34 +168,54 @@ describe("MCP UI interactions", () => {
     }
   });
 
-  it("triggers an agent turn when the UI updates model context", async () => {
-    process.env.MCP_UI_VIEWER = "none";
+  it("keeps independent embedded contexts without starting a turn", async () => {
     const { state } = makeState();
-
-    const runtime = await maybeStartUiSession(state, {
+    state.owner = { signal: new AbortController().signal, isActive: () => true, addCleanup: vi.fn() };
+    const views: Array<{ url: string; close(): Promise<void> }> = [];
+    const host = { open(view: (typeof views)[number]) { views.push(view); return () => {}; } };
+    const open = () => maybeStartUiSession(state, {
       serverName: "demo",
       toolName: "app",
       toolArgs: {},
       uiResourceUri: "ui://app",
+      host,
     });
-    if (!runtime) throw new Error("expected UI runtime");
+    const post = async (index: number, method: "context" | "message", params: UiModelContextParams | UiMessageParams) => {
+      const url = new URL(views[index]!.url);
+      const response = await fetch(new URL(`/proxy/ui/${method}`, url), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: url.searchParams.get("session"), params }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ ok: true, result: {} });
+    };
+    const update = (index: number, selection: string) => post(index, "context", { structuredContent: { selection } });
 
-    await fetch(`${runtime.url.replace(/\/?\?.*$/, "")}/proxy/ui/context`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: state.uiServer.sessionToken, params: { content: [{ type: "text", text: "Use this selection" }] } }),
-    });
+    try {
+      await open();
+      await open();
+      await update(0, "stale");
+      await update(1, "other view");
+      await update(0, "latest");
+      expect(state.sendMessage).not.toHaveBeenCalled();
+      expect(getActiveUiModelContext(state)).toEqual([
+        expect.stringContaining('"selection":"latest"'),
+        expect.stringContaining('"selection":"other view"'),
+      ]);
+      expect(getActiveUiModelContext(makeState().state)).toEqual([]);
 
-    expect(state.sendMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        customType: "mcp-ui-context",
-        content: [{ type: "text", text: expect.stringContaining("Use this selection") }],
-        display: true,
-      }),
-      { triggerTurn: true },
-    );
-
-    runtime.close("test-cleanup");
+      await post(0, "context", {});
+      expect(getActiveUiModelContext(state)).toEqual([expect.stringContaining('"selection":"other view"')]);
+      await post(1, "message", { role: "user", content: [{ type: "text", text: "Explain this" }] });
+      expect(state.sendMessage).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ customType: "mcp-ui-prompt" }), { triggerTurn: true },
+      );
+      await views[1]!.close();
+      expect(getActiveUiModelContext(state)).toEqual([]);
+    } finally {
+      await Promise.all(views.map(view => view.close()));
+    }
   });
 });
 
