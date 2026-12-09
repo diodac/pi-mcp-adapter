@@ -26,21 +26,7 @@ const embeddedSessions = new WeakMap<McpExtensionState, Set<UiServerHandle>>();
 
 type EmbeddedUiHost = {
   open?: (view: { url: string; server: string; tool: string; close(): Promise<void> }) => (() => void) | undefined;
-  shouldOpen?: (server: string, tool: string) => boolean | Promise<boolean>;
 };
-
-function getUiHost(state: McpExtensionState): EmbeddedUiHost {
-  const host: EmbeddedUiHost = {};
-  state.approvalEvents?.emit("workspace:mcp-apps:host:v1", host);
-  return host;
-}
-
-export async function resolveToolUi(state: McpExtensionState, server: string, tool: string, resourceUri?: string) {
-  if (!resourceUri || state.config.mcpServers[server]?.openUi === false) return;
-  const host = getUiHost(state);
-  if (host.open && host.shouldOpen && !await host.shouldOpen(server, tool)) return;
-  return { resourceUri, host };
-}
 
 async function closeEmbeddedView(handle: UiServerHandle, reason: string): Promise<void> {
   if (handle.closeGracefully) await handle.closeGracefully(reason);
@@ -75,7 +61,6 @@ export interface UiSessionRequest {
   toolName: string;
   toolArgs: Record<string, unknown>;
   uiResourceUri: string;
-  host?: EmbeddedUiHost;
   streamMode?: UiStreamMode;
   signal?: AbortSignal;
   onNeedsAuth?: SessionRecoveryDeps["onNeedsAuth"];
@@ -275,7 +260,8 @@ export async function maybeStartUiSession(
 
   try {
     throwIfAborted(runtimeSignal);
-    const host = request.host ?? getUiHost(state);
+    const host: EmbeddedUiHost = {};
+    state.approvalEvents?.emit("workspace:mcp-apps:host:v1", host);
     const embedded = host.open ? getEmbeddedSessions(state) : undefined;
     if (embedded && embedded.size >= 12) throw new Error("Close an MCP App in The Workspace before opening another one");
     if (

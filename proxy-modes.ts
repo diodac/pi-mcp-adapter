@@ -13,7 +13,7 @@ import { getObservedOutput, observedOutputRecorder, renderOutputShape } from "./
 import { reconstructPromptMetadata } from "./metadata-cache.ts";
 import { resolveMcpResultContent, transformMcpResourceContents } from "./tool-registrar.ts";
 import { guardMcpOutput, guardMcpText, guardedMcpDetails, resolveMcpOutputGuardOptions } from "./mcp-output-guard.ts";
-import { maybeStartUiSession, resolveToolUi, summarizeUiSessionResult, type UiSessionRuntime } from "./ui-session.ts";
+import { maybeStartUiSession, summarizeUiSessionResult, type UiSessionRuntime } from "./ui-session.ts";
 import { formatAuthRequiredMessage, formatMcpStatus, normalizeToolArguments, resolveServerUrl, supportsOAuth, truncateAtWord, withToolCallIdMeta } from "./utils.ts";
 import { authenticate, completeAuthFromInput, getAuthStatus, startAuth } from "./mcp-auth-flow.ts";
 import { SessionRecoveryAuthRequiredError, withSessionRecovery } from "./session-recovery.ts";
@@ -1798,6 +1798,8 @@ export async function executeCall(
   }
 
   let uiSession: UiSessionRuntime | null = null;
+  // openUi: false runs the tool as if it declared no UI.
+  const uiResourceUri = state.config.mcpServers[serverName]?.openUi === false ? undefined : toolMeta.uiResourceUri;
   const requestOptions = withUiProgressBridge(
     state.manager.getRequestOptions?.(serverName, ownedSignal) ?? (ownedSignal ? { signal: ownedSignal } : undefined),
     state.ui,
@@ -1888,14 +1890,12 @@ export async function executeCall(
       };
     }
 
-    const toolUi = await resolveToolUi(state, serverName, toolMeta.originalName, toolMeta.uiResourceUri);
-    uiSession = toolUi
+    uiSession = uiResourceUri
       ? await maybeStartUiSession(state, {
           serverName,
           toolName: toolMeta.originalName,
           toolArgs: normalizedArgs,
-          uiResourceUri: toolUi.resourceUri,
-          host: toolUi.host,
+          uiResourceUri,
           ...(toolMeta.uiStreamMode !== undefined ? { streamMode: toolMeta.uiStreamMode } : {}),
           ...(signal ? { signal } : {}),
           onNeedsAuth: recoverAuthConnection,
@@ -1929,7 +1929,7 @@ export async function executeCall(
     // Only a call the model made goes to the background; code callers (scripts, other extensions,
     // internal consumers) and the MCP-UI and Executor flows need the value itself.
     const backgroundTasks = origin !== "script" && state.calledByModel?.(toolCallId) === true
-      && !internalDelivery && !toolUi && toolMeta.executorPath === undefined
+      && !internalDelivery && !uiResourceUri && toolMeta.executorPath === undefined
       ? state.backgroundTasks
       : undefined;
     let startedTask: StartedTask | undefined;
@@ -1991,7 +1991,7 @@ export async function executeCall(
       return { content: [], details: { mode: "call", ...callIdentity } };
     }
 
-    if (toolUi && !result.isError) {
+    if (uiResourceUri && !result.isError) {
       const { message, uiOpen, uiViewer, uiUrl } = summarizeUiSessionResult(uiSession);
       return await renderResult(result, { mode: "call", ...callIdentity, uiOpen, uiViewer, uiUrl }, `\n\n${message}`);
     }

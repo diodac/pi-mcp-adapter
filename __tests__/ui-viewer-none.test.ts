@@ -172,13 +172,16 @@ describe("MCP UI interactions", () => {
     const { state } = makeState();
     state.owner = { signal: new AbortController().signal, isActive: () => true, addCleanup: vi.fn() };
     const views: Array<{ url: string; close(): Promise<void> }> = [];
-    const host = { open(view: (typeof views)[number]) { views.push(view); return () => {}; } };
+    state.approvalEvents = {
+      emit(event: string, host: { open?: (view: (typeof views)[number]) => () => void }) {
+        if (event === "workspace:mcp-apps:host:v1") host.open = (view) => { views.push(view); return () => {}; };
+      },
+    };
     const open = () => maybeStartUiSession(state, {
       serverName: "demo",
       toolName: "app",
       toolArgs: {},
       uiResourceUri: "ui://app",
-      host,
     });
     const post = async (index: number, method: "context" | "message", params: UiModelContextParams | UiMessageParams) => {
       const url = new URL(views[index]!.url);
@@ -367,35 +370,6 @@ describe("embedded view closure requested by a tool result", () => {
     } finally {
       await Promise.all(views.map(view => view.close()));
     }
-  });
-});
-
-describe("embedded view policy", () => {
-  it.each(["proxy", "direct"] as const)("skips a filtered %s view before loading its resource", async (path) => {
-    const { state, callTool } = makeState();
-    const shouldOpen = vi.fn(async () => false);
-    const open = vi.fn();
-    state.approvalEvents = {
-      emit(event: string, host: object) {
-        if (event === "workspace:mcp-apps:host:v1") Object.assign(host, { shouldOpen, open });
-      },
-    };
-    const direct = createDirectToolExecutor(
-      () => state,
-      () => null,
-      { serverName: "demo", originalName: "app", prefixedName: "demo_app", description: "App", uiResourceUri: "ui://app" },
-    );
-    const result = path === "proxy"
-      ? await executeCall(state, "demo_app", {}, "demo")
-      : await direct("call-1", {}, undefined as any, () => {}, undefined as any);
-
-    expect(textOf(result)).toBe("tool output");
-    expect(shouldOpen).toHaveBeenCalledExactlyOnceWith("demo", "app");
-    expect(callTool).toHaveBeenCalledOnce();
-    expect(state.uiResourceHandler.readUiResource).not.toHaveBeenCalled();
-    expect(open).not.toHaveBeenCalled();
-    expect(state.ui.notify).not.toHaveBeenCalled();
-    expect(state.openBrowser).not.toHaveBeenCalled();
   });
 });
 
